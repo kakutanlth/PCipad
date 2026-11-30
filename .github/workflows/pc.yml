@@ -1,0 +1,30 @@
+# Tests the PC side and builds the Windows executable.
+name: PC app
+
+on:
+  push:
+    paths: ["pc/**", ".github/workflows/pc.yml"]
+  pull_request:
+    paths: ["pc/**", ".github/workflows/pc.yml"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usbmirror-windows
+          path: pc/target/release/usbmirror-probe.exe
+          if-no-files-found: error

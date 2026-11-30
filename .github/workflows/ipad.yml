@@ -1,0 +1,53 @@
+# Builds the iPad app on GitHub's macOS runners (free for public repos) and
+# uploads an unsigned .ipa. Sign and install it with Sideloadly or AltStore.
+name: iPad app
+
+on:
+  push:
+    paths: ["ipad/**", ".github/workflows/ipad.yml"]
+  pull_request:
+    paths: ["ipad/**", ".github/workflows/ipad.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ipad
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        working-directory: ipad
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project USBMirror.xcodeproj \
+            -scheme USBMirror \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package .ipa
+        working-directory: ipad
+        run: |
+          APP=build/Build/Products/Release-iphoneos/USBMirror.app
+          test -d "$APP/PlugIns/USBMirrorBroadcast.appex" || { echo "broadcast extension missing from app bundle"; exit 1; }
+          plutil -p "$APP/PlugIns/USBMirrorBroadcast.appex/Info.plist" | grep -A4 NSExtension
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry USBMirror.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: USBMirror-ipa
+          path: ipad/USBMirror.ipa
+          if-no-files-found: error

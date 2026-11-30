@@ -1,0 +1,19 @@
+[package]
+name = "usbmirror"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PC side of USB Mirror: receives an iPad's screen over the USB cable"
+publish = false
+
+[dependencies]
+plist = "1"
+
+[[bin]]
+name = "usbmirror-probe"
+path = "src/bin/usbmirror-probe.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
