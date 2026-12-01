@@ -11,8 +11,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use plist::{Dictionary, Value};
+use usbmirror::audio::AudioBuffer;
 use usbmirror::client::{Client, ClientOptions, Connection, FrameQueue};
-use usbmirror::proto::{self, AudioMeta, AudioSource, Message, VideoFrame, VideoMeta, VideoStats};
+use usbmirror::proto::{
+    self, AudioMeta, AudioPcm, AudioSource, Message, VideoFrame, VideoMeta, VideoStats,
+};
 use usbmirror::usbmux::{self, Mux};
 
 const DEVICE_ID: u64 = 7;
@@ -156,6 +159,7 @@ fn fake_ipad(conn: TcpStream, fake: &Fake) {
     let mut next_audio = Instant::now();
     let mut next_stats = Instant::now();
     let mut frame_number = 0u32;
+    let mut audio_frame = 0u64;
     loop {
         if fake.close_after.is_some_and(|d| start.elapsed() >= d) {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
@@ -192,7 +196,30 @@ fn fake_ipad(conn: TcpStream, fake: &Fake) {
         if !alive {
             return;
         }
-        if Instant::now() >= next_audio {
+        if fake.encoded_video && Instant::now() >= next_audio {
+            // Like ReplayKit on the user's iPad: 1024 frames of 44.1 kHz
+            // 16-bit big-endian stereo. A 440 Hz tone, continuous across buffers.
+            let mut data = Vec::with_capacity(1024 * 4);
+            for i in 0..1024u64 {
+                let t = (audio_frame + i) as f64 / 44_100.0;
+                let v = ((t * 440.0 * std::f64::consts::TAU).sin() * 16_000.0) as i16;
+                data.extend_from_slice(&v.to_be_bytes());
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            audio_frame += 1024;
+            send(Message::AudioPcm(AudioPcm {
+                pts_ns: now_ns - 23_000_000,
+                capture_ns: now_ns - 1_000_000,
+                source: AudioSource::App,
+                channels: 2,
+                bits_per_channel: 16,
+                sample_rate: 44_100,
+                format_flags: 0xe,
+                frames: 1024,
+                data,
+            }));
+            next_audio += Duration::from_micros(23_220);
+        } else if !fake.encoded_video && Instant::now() >= next_audio {
             send(Message::AudioMeta(AudioMeta {
                 pts_ns: now_ns - 1_000_000,
                 sent_ns: now_ns,
@@ -356,11 +383,20 @@ fn v2_fake(close_after: Option<Duration>) -> (Fake, String) {
 }
 
 fn start_client(address: &str, queue: &Arc<FrameQueue>) -> Client {
+    start_client_with_audio(address, queue, None)
+}
+
+fn start_client_with_audio(
+    address: &str,
+    queue: &Arc<FrameQueue>,
+    audio: Option<Arc<AudioBuffer>>,
+) -> Client {
     Client::start(
         ClientOptions {
             mux: Mux::with_address(address),
             udid: None,
             port: proto::DEFAULT_PORT,
+            audio,
         },
         Arc::clone(queue),
     )
@@ -448,4 +484,37 @@ fn probe_understands_encoded_video() {
     assert!(out.contains("low-latency on"), "no encoder stats");
     let capture = summary_ms(&out, "capture->send:");
     assert!((3.5..4.5).contains(&capture), "capture->send {capture}");
+}
+
+#[test]
+fn client_delivers_game_audio() {
+    let (_fake, address) = v2_fake(None);
+    let queue = Arc::new(FrameQueue::new(8));
+    let audio = Arc::new(AudioBuffer::new(40.0));
+    let _client = start_client_with_audio(&address, &queue, Some(Arc::clone(&audio)));
+
+    // Play it like the sound card would: 10 ms at a time, for a second.
+    let mut out = vec![0f32; 441 * 2];
+    let mut heard = Vec::new();
+    let start = Instant::now();
+    let mut pulls = 0u32;
+    while start.elapsed() < Duration::from_millis(1200) {
+        queue.take_all(Duration::ZERO);
+        if start.elapsed() >= Duration::from_millis(10 * pulls as u64) {
+            audio.pull(&mut out);
+            heard.extend_from_slice(&out);
+            pulls += 1;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let st = audio.stats();
+    assert_eq!(st.sample_rate, 44_100);
+    assert!(st.packets > 30, "only {} audio packets", st.packets);
+    // The tone came through: about 16000/32768 = 0.49 peak, both channels equal.
+    let peak = heard.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!((0.45..0.52).contains(&peak), "peak {peak}");
+    assert!(heard.chunks(2).all(|lr| lr[0] == lr[1]));
+    // Delay estimate: ~1 ms to the PC + 23 ms packet + ~40 ms buffer.
+    let latency = st.latency_ms.expect("no latency estimate");
+    assert!((40.0..120.0).contains(&latency), "latency {latency}");
 }

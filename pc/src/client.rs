@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::proto::{self, Message, VideoFrame, VideoStats};
+use crate::audio::{self, AudioBuffer};
+use crate::proto::{self, AudioSource, Message, VideoFrame, VideoStats};
 use crate::usbmux::{self, Device, Mux, MuxStream};
 
 /// Nanoseconds on this PC's monotonic clock since the first call.
@@ -265,6 +266,8 @@ pub struct ClientOptions {
     pub mux: Mux,
     pub udid: Option<String>,
     pub port: u16,
+    /// Where the game audio goes; `None` ignores it.
+    pub audio: Option<Arc<AudioBuffer>>,
 }
 
 impl Default for ClientOptions {
@@ -273,6 +276,7 @@ impl Default for ClientOptions {
             mux: Mux::from_env(),
             udid: None,
             port: proto::DEFAULT_PORT,
+            audio: None,
         }
     }
 }
@@ -419,7 +423,7 @@ fn connection_loop(
                 continue;
             }
         };
-        let reason = run_session(stream, &queue, &status, &stop);
+        let reason = run_session(stream, &queue, options.audio.as_ref(), &status, &stop);
         let mut s = status.lock().unwrap();
         s.events.push(format!("disconnected: {reason}"));
         s.set_connection(Connection::Searching("reconnecting".into()));
@@ -433,6 +437,7 @@ fn connection_loop(
 fn run_session(
     stream: MuxStream,
     queue: &Arc<FrameQueue>,
+    audio: Option<&Arc<AudioBuffer>>,
     status: &Arc<Mutex<Status>>,
     stop: &Arc<AtomicBool>,
 ) -> String {
@@ -441,6 +446,9 @@ fn run_session(
         Err(e) => return e.to_string(),
     };
     queue.reset();
+    if let Some(a) = audio {
+        a.clear();
+    }
     {
         let mut s = status.lock().unwrap();
         s.offset_ns = None;
@@ -449,10 +457,11 @@ fn run_session(
     let ended: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let reader = {
         let (queue, status, ended) = (Arc::clone(queue), Arc::clone(status), Arc::clone(&ended));
+        let audio = audio.cloned();
         thread::Builder::new()
             .name("usbmirror-reader".into())
             .spawn(move || {
-                let reason = read_loop(stream, &queue, &status);
+                let reason = read_loop(stream, &queue, audio.as_deref(), &status);
                 *ended.lock().unwrap() = Some(reason);
             })
             .expect("spawning reader thread")
@@ -492,7 +501,13 @@ fn run_session(
     reason
 }
 
-fn read_loop(stream: MuxStream, queue: &FrameQueue, status: &Mutex<Status>) -> String {
+fn read_loop(
+    stream: MuxStream,
+    queue: &FrameQueue,
+    audio: Option<&AudioBuffer>,
+    status: &Mutex<Status>,
+) -> String {
+    let mut audio_error_reported = false;
     let mut reader = proto::Reader::new(BufReader::with_capacity(1 << 20, stream));
     loop {
         let msg = match reader.read_message() {
@@ -546,6 +561,26 @@ fn read_loop(stream: MuxStream, queue: &FrameQueue, status: &Mutex<Status>) -> S
             }
             Message::Event(text) => status.lock().unwrap().events.push(format!("iPad: {text}")),
             Message::AudioMeta(_) => status.lock().unwrap().audio_buffers += 1,
+            Message::AudioPcm(pcm) => {
+                let capture_to_pc_ms = {
+                    let mut s = status.lock().unwrap();
+                    s.audio_buffers += 1;
+                    s.offset_ns
+                        .map(|off| (recv_ns as i128 - (pcm.capture_ns as i128 - off)) as f64 / 1e6)
+                };
+                let Some(sink) = audio else { continue };
+                if pcm.source != AudioSource::App {
+                    continue;
+                }
+                match audio::to_stereo_f32(&pcm) {
+                    Ok(stereo) => sink.push(pcm.sample_rate, &stereo, capture_to_pc_ms),
+                    Err(e) if !audio_error_reported => {
+                        audio_error_reported = true;
+                        status.lock().unwrap().events.push(format!("audio: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
             _ => {}
         }
     }

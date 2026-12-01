@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreMedia
 import Foundation
 import ReplayKit
@@ -5,8 +6,8 @@ import ReplayKit
 /// The broadcast extension. iPadOS starts it when you choose "USB Mirror" in
 /// the broadcast picker, then hands it every screen frame and audio buffer.
 ///
-/// Video is hardware-encoded to H.264 and sent as VIDEO_FRAME. Audio is still
-/// sent as metadata only (step 3 sends the samples).
+/// Video is hardware-encoded to H.264 and sent as VIDEO_FRAME. The game's
+/// audio is sent uncompressed as AUDIO_PCM; the iPad keeps playing it too.
 final class SampleHandler: RPBroadcastSampleHandler {
     private let server = StreamServer(port: Wire.port)
     private let encoder = VideoEncoder()
@@ -55,9 +56,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard server.isClientConnected else { return }
             encoder.encode(sampleBuffer, orientation: Self.orientation(of: sampleBuffer), captureNanos: Clock.nowNanos())
         case .audioApp:
-            sendAudioMeta(sampleBuffer, source: 0)
+            guard server.isClientConnected else { return }
+            sendAudio(sampleBuffer, source: 0)
         case .audioMic:
-            sendAudioMeta(sampleBuffer, source: 1)
+            break // The picker's microphone button is hidden; nothing to send.
         @unknown default:
             break
         }
@@ -85,21 +87,37 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return w.encoded()
     }
 
-    private func sendAudioMeta(_ sampleBuffer: CMSampleBuffer, source: UInt8) {
+    /// AUDIO_PCM: u64 pts_ns, u64 capture_ns, u8 source, u8 channels,
+    /// u8 bits_per_channel, u8 reserved, u32 sample_rate, u32 format_flags,
+    /// u32 frames, then the samples exactly as ReplayKit delivered them
+    /// (the PC converts; about 1.4 Mbit/s for 44.1 kHz 16-bit stereo).
+    private func sendAudio(_ sampleBuffer: CMSampleBuffer, source: UInt8) {
+        let captureNanos = Clock.nowNanos()
         guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              let block = CMSampleBufferGetDataBuffer(sampleBuffer)
         else { return }
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { return }
 
-        var w = MessageWriter(.audioMeta)
+        var samples = Data(count: length)
+        let copied = samples.withUnsafeMutableBytes { raw in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
+        }
+        guard copied == kCMBlockBufferNoErr else { return }
+
+        var w = MessageWriter(.audioPCM, capacity: length + 32)
         w.u64(Clock.nanos(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)))
-        w.u64(Clock.nowNanos())
+        w.u64(captureNanos)
         w.u8(source)
-        w.f64(asbd.mSampleRate)
-        w.u32(asbd.mFormatID)
+        w.u8(UInt8(clamping: asbd.mChannelsPerFrame))
+        w.u8(UInt8(clamping: asbd.mBitsPerChannel))
+        w.u8(0)
+        w.u32(UInt32(asbd.mSampleRate))
         w.u32(asbd.mFormatFlags)
-        w.u32(asbd.mChannelsPerFrame)
-        w.u32(asbd.mBitsPerChannel)
         w.u32(UInt32(CMSampleBufferGetNumSamples(sampleBuffer)))
+        w.bytes(samples)
         server.send(w.encoded(), droppable: true)
     }
 
@@ -110,6 +128,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             "os": ProcessInfo.processInfo.operatingSystemVersionString,
             "app": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
             "video": "h264",
+            "audio": "pcm",
         ]
         var w = MessageWriter(.hello)
         w.bytes((try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])) ?? Data("{}".utf8))

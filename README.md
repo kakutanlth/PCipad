@@ -21,13 +21,16 @@ PC:   usbmirror (Rust) <-----------+   -> window + audio -> Discord / OBS
 
 ## Status
 
-**Step 2 of 4: video.** The iPad hardware-encodes the screen as H.264
-(about 30 Mbit/s, 60 fps, no B-frames, Apple's low-latency mode) and the
-Windows viewer `usbmirror.exe` decodes it on the GPU and shows it in a window.
+**Step 3 of 4: game audio.** The iPad sends the game's audio uncompressed
+alongside the H.264 video (about 30 Mbit/s, 60 fps). The Windows viewer
+`usbmirror.exe` decodes the video on the GPU, plays the audio, and by default
+delays the video slightly so picture and sound line up for your stream.
 
-- Step 1 (done): USB link proof of concept, measured on an M1 iPad Pro:
-  60 fps at 1920x1440, ~0.6 ms over the cable, 304 Mbit/s throughput.
-- Next: 3) game audio on the PC, 4) polish (stats overlay, latency test).
+- Step 1 (done): USB link measured on an M1 iPad Pro: 60 fps at 1920x1440,
+  ~0.6 ms over the cable, 304 Mbit/s throughput.
+- Step 2 (done): video. Measured: 60 fps, ~12.8 ms from the iPad getting a
+  frame to the PC showing it (10 ms of that is the iPad's encoder).
+- Next: 4) polish (latency test, setup guide).
 
 `usbmirror-probe.exe` is still there for diagnosing the link.
 
@@ -84,28 +87,58 @@ as one of them.
 | Key | Action |
 |---|---|
 | F11 or double-click | Fullscreen on/off (Esc leaves) |
+| M | Mute the PC's copy of the audio on/off |
+| S | Automatic audio/video sync on/off (on by default) |
+| `,` and `.` | Video delay -/+ 5 ms (turns automatic sync off) |
+| `[` and `]` | Audio buffer -/+ 5 ms (smaller = less delay, more risk of dropouts) |
+| V | Tearing on/off (frames shown up to one refresh sooner, but with tear lines) |
 | R | Rotate 90° (if the picture is sideways or upside down) |
 | C | Switch color range (if blacks look grey or washed out, or dark areas are crushed) |
 
 The title bar shows live numbers once a second (the console window shows the
 same line, so you can copy it):
 
+Example (the video numbers are from a real session; the audio numbers are
+illustrative until measured):
+
 ```
-USB Mirror - 60 fps | 28.4 Mbit/s | encode 4.1 ms | iPad->PC 6.0 ms | PC 3.2 ms | total 9.2 ms (max 14) | dropped iPad 0 PC 0, skipped 0 | ext 18 MB | GPU
+USB Mirror - 60 fps | 29.4 Mbit/s | video 12.8 ms (encode 10.1, max 15) | audio 75 ms (buffer 40) | video delay 62 ms (auto) | dropped iPad 0 PC 0 | ext 6 MB | GPU
 ```
 
 | Field | Meaning |
 |---|---|
-| encode | Time in the iPad's hardware encoder |
-| iPad->PC | From the iPad receiving the frame to the PC receiving it (encode + USB) |
-| PC | From the PC receiving the frame to handing it to the screen (decode + draw) |
-| total | The sum. Not counted: ReplayKit's own delay before the frame, and the monitor |
-| dropped / skipped | Frames thrown away to keep the delay low (should be 0 or close) |
+| video | From the iPad receiving a frame to the PC showing it, not counting the sync delay. Not counted: ReplayKit's own delay before that, and the monitor |
+| encode | Time in the iPad's hardware encoder (part of "video") |
+| audio | Estimated delay from the iPad producing a sound to it leaving the PC's sound card (includes the buffer) |
+| video delay | How long the video is held back to match the audio. With auto sync it follows "audio" minus "video" |
+| dropouts | Times the audio ran dry (raise the buffer with `]` if this keeps growing) |
+| late frames | Frames that arrived far later than usual (a hiccup on the iPad or USB side) |
+| dropped | Frames thrown away to keep the delay low (should be 0 or close) |
 | ext | Memory of the iPad's broadcast extension (iPadOS kills it above 50 MB) |
 | GPU / CPU | Where the video is decoded (`--software` forces CPU) |
 
-**Streaming:** in Discord, share the "USB Mirror" window. In OBS, add a
-Window Capture of it. Game audio comes in step 3.
+### Audio
+
+The iPad keeps playing the game sound itself. The viewer also plays a copy on
+the PC, by default on Windows' default playback device.
+
+- `usbmirror.exe --list-audio-devices` lists playback devices;
+  `usbmirror.exe --audio-device "Name"` picks one (part of the name is enough).
+- **For streaming without hearing an echo:** send the viewer's audio to a
+  device you don't listen to (for example a virtual cable, or a monitor's
+  HDMI output with nothing connected). Discord's "share window with sound" and
+  OBS's Application Audio Capture take the audio from the viewer itself,
+  whichever device it plays on.
+- **Listening on the PC (DAC + IEMs):** possible, but this copy is about
+  60-80 ms behind the iPad's own sound, which matters for a rhythm game. If
+  you try it, lower the buffer with `[` (or `--audio-buffer 25`) and set the
+  game's audio timing offset to compensate.
+- `--no-audio` turns the PC's copy off completely.
+
+**Streaming:** in Discord, share the "USB Mirror" window with sound. In OBS,
+add a Window Capture of it and an Application Audio Capture of `usbmirror.exe`.
+Picture and sound are already lined up by the viewer (auto sync), so no extra
+offset is needed in OBS.
 
 ### Testing the link
 
@@ -122,6 +155,9 @@ Close the viewer first: only one program can be connected at a time.
 | Title says "Start the broadcast" | The iPad is found but not broadcasting. Start it (step 4.1). |
 | Picture sideways or upside down | Press R. |
 | Colors look washed out or too dark | Press C. |
+| Tear lines in the picture | Tearing is off by default; if you see them, check the title bar doesn't say "tearing" (V toggles it). |
+| No sound on the PC | Check the console for `audio:` lines; try `--audio-device` with another device. |
+| Crackling or gaps in the sound | Raise the audio buffer with `]` (the title shows dropouts). |
 | `cannot reach the usbmux service` | Install iTunes or Apple Devices (step 2). |
 | `no iPad connected by USB` | Check the cable, unlock the iPad, tap Trust. `usbmirror-probe --list` shows what the PC sees. |
 | `connection refused` (probe) | The broadcast isn't running. Start it (step 4.1). |

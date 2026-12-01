@@ -1,4 +1,4 @@
-# Wire protocol (v2)
+# Wire protocol (v3)
 
 The iPad's broadcast extension listens on TCP port **7655**, bound to the
 iPad's loopback interface. The PC reaches it through the USB cable using
@@ -35,12 +35,15 @@ Every message, in both directions:
 | 0x07 | `EVENT`      | UTF-8 text, e.g. `paused`, `resumed`, `finished`. |
 | 0x08 | `STATS`      | `u64 extension_memory_bytes, u32 dropped_messages`, then (v2) `u32 video_frames_sent, u32 video_bytes_sent` (last second), `u32 encoder_skipped, u32 encode_avg_us, u8 low_latency`. Sent once per second. Readers must accept the short v1 form. |
 | 0x09 | `VIDEO_FRAME` | `u64 capture_ns, u64 sent_ns, u32 width, u32 height, u32 orientation, u32 encode_us, u8 codec, u8 flags`, then the encoded data. `codec` 1 = H.264 Annex B (start codes) with SPS/PPS in front of every keyframe. `flags` bit 0 = keyframe. |
+| 0x0A | `AUDIO_PCM`  | `u64 pts_ns, u64 capture_ns, u8 source (0 = app), u8 channels, u8 bits_per_channel, u8 reserved, u32 sample_rate, u32 format_flags (Core Audio), u32 frames`, then the samples exactly as ReplayKit delivered them. On the iPads measured so far: 44100 Hz, 2 channels, 16-bit signed big-endian interleaved, 1024 frames (~1.4 Mbit/s). Only sent while a PC is connected. (v3) |
 
 `VIDEO_META` (v1) described frames before there was an encoder; v2 sends
 `VIDEO_FRAME` instead. `capture_ns` is when the extension received the frame
 from ReplayKit, on its own clock. ReplayKit's presentation timestamps are not
-used: they are mostly ahead of the host clock. `AUDIO_META` stays until step 3
-adds `AUDIO_PCM`.
+used: they are mostly ahead of the host clock. Since v3 the
+extension sends `AUDIO_PCM` instead of `AUDIO_META`. The PC converts the
+samples, keeps a small jitter buffer (default 40 ms) and adjusts playback
+speed by up to ±0.5% to follow clock drift between the two devices.
 
 The iPad only encodes while a PC is connected, and every connection starts
 with a keyframe.

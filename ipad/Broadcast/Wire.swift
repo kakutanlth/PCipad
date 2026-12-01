@@ -4,7 +4,7 @@ import Foundation
 enum Wire {
     /// TCP port the extension listens on, on the iPad's loopback interface.
     static let port: UInt16 = 7655
-    static let version = 2
+    static let version = 3
     static let maxMessageLength = 16 * 1024 * 1024
 }
 
@@ -19,6 +19,7 @@ enum MessageType: UInt8 {
     case event = 0x07
     case stats = 0x08
     case videoFrame = 0x09
+    case audioPCM = 0x0A
     // PC -> iPad
     case ping = 0x81
     case benchRequest = 0x82

@@ -2,8 +2,10 @@
 //!
 //! Uses the Direct3D 11 video processor, which converts NV12 to RGB, rotates
 //! by quarter turns and scales in one GPU pass, straight into a flip-model
-//! swap chain. Presents without waiting for vsync (tearing allowed when the
-//! system supports it) to keep latency minimal.
+//! swap chain. Presents without blocking on vsync. By default the desktop
+//! compositor shows each frame at the next refresh (no tearing); optionally
+//! frames can be shown immediately, which saves up to one refresh at the
+//! cost of visible tearing lines (`--tearing` or the V key).
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -31,7 +33,10 @@ pub struct Presenter {
     video_context: ID3D11VideoContext,
     video_context1: Option<ID3D11VideoContext1>,
     swap_chain: IDXGISwapChain1,
-    tearing: bool,
+    /// The system supports presenting with tearing.
+    tearing_supported: bool,
+    /// Present immediately, tearing allowed (lower delay, visible tear lines).
+    pub allow_tearing: bool,
     width: u32,
     height: u32,
     processor: Option<Processor>,
@@ -95,7 +100,8 @@ impl Presenter {
                 video_context,
                 video_context1,
                 swap_chain,
-                tearing,
+                tearing_supported: tearing,
+                allow_tearing: false,
                 width: width.max(1),
                 height: height.max(1),
                 processor: None,
@@ -106,8 +112,8 @@ impl Presenter {
         }
     }
 
-    pub fn tearing(&self) -> bool {
-        self.tearing
+    pub fn tearing_supported(&self) -> bool {
+        self.tearing_supported
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -122,7 +128,7 @@ impl Presenter {
                 width,
                 height,
                 DXGI_FORMAT_UNKNOWN,
-                swap_chain_flags(self.tearing),
+                swap_chain_flags(self.tearing_supported),
             )?;
         }
         self.width = width;
@@ -220,7 +226,7 @@ impl Presenter {
             ManuallyDrop::drop(&mut stream.pInputSurface);
             blt?;
 
-            let flags = if self.tearing {
+            let flags = if self.tearing_supported && self.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
                 DXGI_PRESENT(0)

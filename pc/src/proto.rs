@@ -22,6 +22,7 @@ pub mod kind {
     pub const EVENT: u8 = 0x07;
     pub const STATS: u8 = 0x08;
     pub const VIDEO_FRAME: u8 = 0x09;
+    pub const AUDIO_PCM: u8 = 0x0A;
     // PC -> iPad
     pub const PING: u8 = 0x81;
     pub const BENCH_REQUEST: u8 = 0x82;
@@ -43,6 +44,23 @@ pub struct VideoFrame {
     pub encode_us: u32,
     pub codec: u8,
     pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+/// One buffer of uncompressed audio, as ReplayKit delivered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPcm {
+    /// ReplayKit's presentation timestamp (iPad clock).
+    pub pts_ns: u64,
+    /// When the extension received the buffer (iPad clock).
+    pub capture_ns: u64,
+    pub source: AudioSource,
+    pub channels: u8,
+    pub bits_per_channel: u8,
+    pub sample_rate: u32,
+    /// Core Audio format flags (float, big-endian, non-interleaved...).
+    pub format_flags: u32,
+    pub frames: u32,
     pub data: Vec<u8>,
 }
 
@@ -141,6 +159,7 @@ pub enum Message {
         video: Option<VideoStats>,
     },
     VideoFrame(VideoFrame),
+    AudioPcm(AudioPcm),
     RequestKeyframe,
     Ping {
         nonce: u64,
@@ -164,6 +183,7 @@ impl Message {
             Message::Event(_) => kind::EVENT,
             Message::Stats { .. } => kind::STATS,
             Message::VideoFrame(_) => kind::VIDEO_FRAME,
+            Message::AudioPcm(_) => kind::AUDIO_PCM,
             Message::RequestKeyframe => kind::REQUEST_KEYFRAME,
             Message::Ping { .. } => kind::PING,
             Message::BenchRequest { .. } => kind::BENCH_REQUEST,
@@ -231,6 +251,19 @@ impl Message {
                 p.push(v.codec);
                 p.push(v.keyframe as u8);
                 p.extend_from_slice(&v.data);
+            }
+            Message::AudioPcm(a) => {
+                p.reserve(AUDIO_PCM_HEADER + a.data.len());
+                put_u64(&mut p, a.pts_ns);
+                put_u64(&mut p, a.capture_ns);
+                p.push(source_byte(a.source));
+                p.push(a.channels);
+                p.push(a.bits_per_channel);
+                p.push(0);
+                put_u32(&mut p, a.sample_rate);
+                put_u32(&mut p, a.format_flags);
+                put_u32(&mut p, a.frames);
+                p.extend_from_slice(&a.data);
             }
             Message::RequestKeyframe => {}
             Message::Ping { nonce } => put_u64(&mut p, *nonce),
@@ -303,6 +336,20 @@ impl Message {
                 keyframe: f.u8()? & 1 != 0,
                 data: payload[VIDEO_FRAME_HEADER..].to_vec(),
             }),
+            kind::AUDIO_PCM => Message::AudioPcm(AudioPcm {
+                pts_ns: f.u64()?,
+                capture_ns: f.u64()?,
+                source: source_from(f.u8()?),
+                channels: f.u8()?,
+                bits_per_channel: f.u8()?,
+                sample_rate: {
+                    f.u8()?; // reserved
+                    f.u32()?
+                },
+                format_flags: f.u32()?,
+                frames: f.u32()?,
+                data: payload[AUDIO_PCM_HEADER..].to_vec(),
+            }),
             kind::REQUEST_KEYFRAME => Message::RequestKeyframe,
             kind::PING => Message::Ping { nonce: f.u64()? },
             kind::BENCH_REQUEST => Message::BenchRequest {
@@ -315,6 +362,24 @@ impl Message {
 
 /// Size of the VIDEO_FRAME fields before the encoded data.
 const VIDEO_FRAME_HEADER: usize = 34;
+/// Size of the AUDIO_PCM fields before the samples.
+const AUDIO_PCM_HEADER: usize = 32;
+
+fn source_byte(s: AudioSource) -> u8 {
+    match s {
+        AudioSource::App => 0,
+        AudioSource::Mic => 1,
+        AudioSource::Other(x) => x,
+    }
+}
+
+fn source_from(b: u8) -> AudioSource {
+    match b {
+        0 => AudioSource::App,
+        1 => AudioSource::Mic,
+        x => AudioSource::Other(x),
+    }
+}
 
 /// Builds a length-prefixed frame.
 pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -473,6 +538,30 @@ mod tests {
             data: vec![0, 0, 0, 1, 0x67, 0x64],
         }));
         round_trip(Message::RequestKeyframe);
+        round_trip(Message::AudioPcm(AudioPcm {
+            pts_ns: 5,
+            capture_ns: 6,
+            source: AudioSource::App,
+            channels: 2,
+            bits_per_channel: 16,
+            sample_rate: 44_100,
+            format_flags: 0xe,
+            frames: 2,
+            data: vec![0, 1, 0, 2, 0, 3, 0, 4],
+        }));
+        // AUDIO_PCM header is 32 bytes, as in the Swift writer.
+        let a = Message::AudioPcm(AudioPcm {
+            pts_ns: 0,
+            capture_ns: 0,
+            source: AudioSource::App,
+            channels: 2,
+            bits_per_channel: 16,
+            sample_rate: 44_100,
+            format_flags: 0,
+            frames: 0,
+            data: vec![],
+        });
+        assert_eq!(a.encode().len(), 5 + 32);
         round_trip(Message::Ping { nonce: 5 });
         round_trip(Message::BenchRequest { megabytes: 100 });
     }

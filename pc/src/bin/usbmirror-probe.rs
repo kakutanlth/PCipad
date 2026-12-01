@@ -342,6 +342,20 @@ impl State {
                     recv_ns,
                 );
             }
+            Message::AudioPcm(a) => self.handle(
+                Message::AudioMeta(AudioMeta {
+                    pts_ns: a.pts_ns,
+                    sent_ns: a.capture_ns,
+                    source: a.source,
+                    sample_rate: a.sample_rate as f64,
+                    format_id: u32::from_be_bytes(*b"lpcm"),
+                    format_flags: a.format_flags,
+                    channels: a.channels as u32,
+                    bits_per_channel: a.bits_per_channel as u32,
+                    frames: a.frames,
+                }),
+                recv_ns,
+            ),
             Message::VideoMeta(v) => {
                 for w in [&mut self.window, &mut self.totals] {
                     w.video_frames += 1;
