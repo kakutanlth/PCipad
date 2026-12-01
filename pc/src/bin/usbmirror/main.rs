@@ -5,6 +5,9 @@
 mod decoder;
 #[cfg(windows)]
 mod present;
+// Plain file handling; built everywhere so its tests run on any system.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod settings;
 #[cfg(windows)]
 mod sound;
 #[cfg(windows)]
@@ -22,12 +25,18 @@ OPTIONS:
     --software                Decode video on the CPU instead of the GPU
     --tearing                 Show frames immediately (up to one refresh sooner, but tear lines)
     --no-audio                Don't play the game audio
-    --audio-device <NAME>     Play on the device whose name contains NAME (default: Windows default)
+    --audio-device <NAME>     Play on the device whose name contains NAME
     --list-audio-devices      List playback devices and exit
     --audio-buffer <MS>       Audio kept in reserve against hiccups (default: 40)
     --video-delay <MS>        Delay video by MS to line it up with audio (turns off auto sync)
     --no-sync                 Don't delay video automatically to match the audio
     -h, --help                Show this help
+
+The audio device and buffer are normally picked from the right-click menu and
+remembered in usbmirror-settings.txt. --audio-device and --audio-buffer
+override them each time the viewer starts.
+
+RIGHT-CLICK the picture for the settings menu.
 
 KEYS:
     F11 / double-click   Fullscreen on/off      Esc     Leave fullscreen
@@ -44,7 +53,7 @@ struct Args {
     audio: bool,
     audio_device: Option<String>,
     list_audio_devices: bool,
-    audio_buffer_ms: f64,
+    audio_buffer_ms: Option<f64>,
     video_delay_ms: Option<f64>,
     sync: bool,
 }
@@ -58,7 +67,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         audio: true,
         audio_device: None,
         list_audio_devices: false,
-        audio_buffer_ms: 40.0,
+        audio_buffer_ms: None,
         video_delay_ms: None,
         sync: true,
     };
@@ -81,7 +90,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 let ms: f64 = value("--audio-buffer")?
                     .parse()
                     .map_err(|_| "--audio-buffer must be a number of milliseconds")?;
-                args.audio_buffer_ms = ms.clamp(10.0, 500.0);
+                args.audio_buffer_ms = Some(settings::clamp_audio_buffer(ms));
             }
             "--video-delay" => {
                 let ms: f64 = value("--video-delay")?
@@ -155,8 +164,9 @@ mod viewer {
 
     use crate::decoder::{DecodedFrame, Decoder, FrameMeta};
     use crate::present::Presenter;
+    use crate::settings::{self, pick_device, Settings};
     use crate::sound::{self, AudioOutput};
-    use crate::window::{Window, WindowEvent, VK_DOUBLE_CLICK};
+    use crate::window::{MenuItem, Window, WindowEvent, VK_DOUBLE_CLICK};
     use crate::Args;
 
     // Virtual-key codes for the punctuation keys (US layout positions).
@@ -201,6 +211,27 @@ mod viewer {
         delay_ms: f64,
     }
 
+    /// What the keys and the right-click menu can change.
+    struct Controls {
+        sync: Sync,
+        extra_turns: u32,
+        range_flipped: bool,
+        /// Remembered between runs.
+        settings: Settings,
+    }
+
+    impl Controls {
+        fn save_settings(&self) {
+            match self.settings.save() {
+                Ok(()) => {}
+                Err(e) => eprintln!(
+                    "couldn't save {} next to usbmirror.exe ({e}); the change lasts until you close the viewer",
+                    settings::FILE_NAME
+                ),
+            }
+        }
+    }
+
     pub fn run(args: Args) -> Result<()> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -219,14 +250,21 @@ mod viewer {
         let (w, h) = window.client_size();
         let mut presenter = Presenter::new(&device, window.hwnd, w, h)?;
         presenter.allow_tearing = args.tearing && presenter.tearing_supported();
-        println!("USB Mirror viewer. F11 = fullscreen, M = mute, S = auto sync, V = tearing. --help lists all keys.");
+        println!("USB Mirror viewer. Right-click the picture for settings. F11 = fullscreen, M = mute. --help lists all keys.");
 
+        let mut settings = Settings::load();
+        if let Some(device) = &args.audio_device {
+            settings.audio_device = Some(device.clone());
+        }
+        if let Some(ms) = args.audio_buffer_ms {
+            settings.audio_buffer_ms = ms;
+        }
         let audio = args
             .audio
-            .then(|| Arc::new(AudioBuffer::new(args.audio_buffer_ms)));
-        let _audio_output = audio
+            .then(|| Arc::new(AudioBuffer::new(settings.audio_buffer_ms)));
+        let audio_output = audio
             .as_ref()
-            .map(|buffer| AudioOutput::start(Arc::clone(buffer), args.audio_device.clone()));
+            .map(|buffer| AudioOutput::start(Arc::clone(buffer), settings.audio_device.clone()));
 
         let queue = Arc::new(FrameQueue::new(6));
         let client = Client::start(
@@ -242,12 +280,15 @@ mod viewer {
         let mut decoder: Option<(Decoder, u32, u32)> = None;
         let mut shown: Option<DecodedFrame> = None;
         let mut delayed: VecDeque<ReceivedFrame> = VecDeque::new();
-        let mut sync = Sync {
-            auto: args.sync && audio.is_some(),
-            delay_ms: args.video_delay_ms.unwrap_or(0.0),
+        let mut controls = Controls {
+            sync: Sync {
+                auto: args.sync && audio.is_some(),
+                delay_ms: args.video_delay_ms.unwrap_or(0.0),
+            },
+            extra_turns: 0,
+            range_flipped: false,
+            settings,
         };
-        let mut extra_turns = 0u32;
-        let mut range_flipped = false;
         let mut stats = ViewerStats::default();
         let mut next_report = Instant::now() + Duration::from_secs(1);
         let mut title_state = String::new();
@@ -266,21 +307,36 @@ mod viewer {
                     }
                     WindowEvent::Redraw => redraw = true,
                     WindowEvent::Key(key) => {
-                        redraw |= handle_key(
-                            key,
-                            &mut window,
-                            &mut presenter,
-                            audio.as_deref(),
-                            &mut sync,
-                            &mut extra_turns,
-                            &mut range_flipped,
-                        )
+                        if let Some(action) = key_action(key, &window) {
+                            redraw |= apply(
+                                action,
+                                &mut window,
+                                &mut presenter,
+                                audio.as_deref(),
+                                audio_output.as_ref(),
+                                &mut controls,
+                            );
+                        }
+                    }
+                    WindowEvent::Menu => {
+                        if let Some(action) =
+                            show_menu(&window, &presenter, audio.as_deref(), &controls)
+                        {
+                            redraw |= apply(
+                                action,
+                                &mut window,
+                                &mut presenter,
+                                audio.as_deref(),
+                                audio_output.as_ref(),
+                                &mut controls,
+                            );
+                        }
                     }
                 }
             }
 
             // Take new frames, waking early if a delayed frame becomes due.
-            let delay_ns = (sync.delay_ms * 1e6) as u64;
+            let delay_ns = (controls.sync.delay_ms * 1e6) as u64;
             let wait = match delayed.front() {
                 Some(f) => {
                     let due = f.received_ns + delay_ns;
@@ -363,11 +419,11 @@ mod viewer {
 
             if let Some(picture) = &shown {
                 if new_picture || redraw {
-                    let full_range = picture.full_range != range_flipped;
-                    match presenter.present(picture, extra_turns, full_range) {
+                    let full_range = picture.full_range != controls.range_flipped;
+                    match presenter.present(picture, controls.extra_turns, full_range) {
                         Ok(()) => {
                             if new_picture {
-                                stats.record(&picture.meta, sync.delay_ms);
+                                stats.record(&picture.meta, controls.sync.delay_ms);
                             }
                         }
                         Err(e) => {
@@ -392,17 +448,17 @@ mod viewer {
                     delayed.clear();
                     let _ = presenter.clear();
                 }
-                if connected && sync.auto {
-                    auto_sync(&mut sync, &stats, audio.as_deref());
+                if connected && controls.sync.auto {
+                    auto_sync(&mut controls.sync, &stats, audio.as_deref());
                 }
                 let title = match &report.connection {
                     Connection::Connected(_) => {
-                        stats.title(&report, queue.dropped(), audio.as_deref(), &sync, presenter.allow_tearing)
+                        stats.title(&report, queue.dropped(), audio.as_deref(), &controls.sync, presenter.allow_tearing)
                     }
                     Connection::WaitingForBroadcast => {
-                        "USB Mirror - iPad found. Start the broadcast: USB Mirror app > record button".into()
+                        "USB Mirror - iPad found. Start the broadcast: USB Mirror app > record button (right-click for settings)".into()
                     }
-                    Connection::Searching(why) => format!("USB Mirror - {why}"),
+                    Connection::Searching(why) => format!("USB Mirror - {why} (right-click for settings)"),
                 };
                 if connected {
                     println!("{title}");
@@ -416,32 +472,66 @@ mod viewer {
         }
     }
 
+    /// Something the user asked for, from a key or the right-click menu.
+    enum Action {
+        Fullscreen,
+        Rotate,
+        ColorRange,
+        Tearing,
+        Mute,
+        AutoSync,
+        AudioBuffer(f64),
+        AudioBufferStep(f64),
+        VideoDelayStep(f64),
+        /// `None` follows the Windows default device.
+        AudioDevice(Option<String>),
+    }
+
+    fn key_action(key: u16, window: &Window) -> Option<Action> {
+        Some(match key {
+            k if k == VK_F11.0 || k == VK_DOUBLE_CLICK => Action::Fullscreen,
+            k if k == VK_ESCAPE.0 && window.is_fullscreen() => Action::Fullscreen,
+            k if k == u16::from(b'R') => Action::Rotate,
+            k if k == u16::from(b'C') => Action::ColorRange,
+            k if k == u16::from(b'V') => Action::Tearing,
+            k if k == u16::from(b'M') => Action::Mute,
+            k if k == u16::from(b'S') => Action::AutoSync,
+            VK_OEM_4 => Action::AudioBufferStep(-5.0),
+            VK_OEM_6 => Action::AudioBufferStep(5.0),
+            VK_OEM_COMMA => Action::VideoDelayStep(-5.0),
+            VK_OEM_PERIOD => Action::VideoDelayStep(5.0),
+            _ => return None,
+        })
+    }
+
     /// Returns whether the picture should be redrawn.
-    fn handle_key(
-        key: u16,
+    fn apply(
+        action: Action,
         window: &mut Window,
         presenter: &mut Presenter,
         audio: Option<&AudioBuffer>,
-        sync: &mut Sync,
-        extra_turns: &mut u32,
-        range_flipped: &mut bool,
+        audio_output: Option<&AudioOutput>,
+        controls: &mut Controls,
     ) -> bool {
-        match key {
-            k if k == VK_F11.0 || k == VK_DOUBLE_CLICK => window.toggle_fullscreen(),
-            k if k == VK_ESCAPE.0 && window.is_fullscreen() => window.toggle_fullscreen(),
-            k if k == u16::from(b'R') => {
-                *extra_turns = (*extra_turns + 1) % 4;
+        match action {
+            Action::Fullscreen => window.toggle_fullscreen(),
+            Action::Rotate => {
+                controls.extra_turns = (controls.extra_turns + 1) % 4;
                 return true;
             }
-            k if k == u16::from(b'C') => {
-                *range_flipped = !*range_flipped;
+            Action::ColorRange => {
+                controls.range_flipped = !controls.range_flipped;
                 println!(
                     "color range switched ({})",
-                    if *range_flipped { "flipped" } else { "auto" }
+                    if controls.range_flipped {
+                        "flipped"
+                    } else {
+                        "auto"
+                    }
                 );
                 return true;
             }
-            k if k == u16::from(b'V') => {
+            Action::Tearing => {
                 if presenter.tearing_supported() {
                     presenter.allow_tearing = !presenter.allow_tearing;
                     println!(
@@ -456,34 +546,178 @@ mod viewer {
                     println!("this system doesn't support tearing presents");
                 }
             }
-            k if k == u16::from(b'M') => {
+            Action::Mute => {
                 if let Some(a) = audio {
                     a.set_muted(!a.muted());
                     println!("audio {}", if a.muted() { "muted" } else { "unmuted" });
                 }
             }
-            k if k == u16::from(b'S') => {
+            Action::AutoSync => {
                 if audio.is_some() {
-                    sync.auto = !sync.auto;
-                    println!("auto sync {}", if sync.auto { "on" } else { "off" });
+                    controls.sync.auto = !controls.sync.auto;
+                    println!(
+                        "auto sync {}",
+                        if controls.sync.auto { "on" } else { "off" }
+                    );
                 }
             }
-            VK_OEM_4 | VK_OEM_6 => {
+            Action::AudioBuffer(ms) | Action::AudioBufferStep(ms) => {
                 if let Some(a) = audio {
-                    let step = if key == VK_OEM_6 { 5.0 } else { -5.0 };
-                    a.set_target_ms((a.target_ms() + step).clamp(10.0, 500.0));
+                    let ms = match action {
+                        Action::AudioBufferStep(step) => a.target_ms() + step,
+                        _ => ms,
+                    };
+                    a.set_target_ms(settings::clamp_audio_buffer(ms));
                     println!("audio buffer {:.0} ms", a.target_ms());
+                    controls.settings.audio_buffer_ms = a.target_ms();
+                    controls.save_settings();
                 }
             }
-            VK_OEM_COMMA | VK_OEM_PERIOD => {
-                let step = if key == VK_OEM_PERIOD { 5.0 } else { -5.0 };
-                sync.auto = false;
-                sync.delay_ms = (sync.delay_ms + step).clamp(0.0, 1000.0);
-                println!("video delay {:.0} ms (auto sync off)", sync.delay_ms);
+            Action::VideoDelayStep(step) => {
+                controls.sync.auto = false;
+                controls.sync.delay_ms = (controls.sync.delay_ms + step).clamp(0.0, 1000.0);
+                println!(
+                    "video delay {:.0} ms (auto sync off)",
+                    controls.sync.delay_ms
+                );
             }
-            _ => {}
+            Action::AudioDevice(device) => {
+                if let Some(output) = audio_output {
+                    println!(
+                        "audio output: switching to {}",
+                        device.as_deref().unwrap_or("the Windows default device")
+                    );
+                    output.set_device(device.clone());
+                    controls.settings.audio_device = device;
+                    controls.save_settings();
+                }
+            }
         }
         false
+    }
+
+    // Right-click menu command ids.
+    const CMD_FULLSCREEN: u32 = 1;
+    const CMD_ROTATE: u32 = 2;
+    const CMD_COLOR_RANGE: u32 = 3;
+    const CMD_TEARING: u32 = 4;
+    const CMD_MUTE: u32 = 5;
+    const CMD_AUTO_SYNC: u32 = 6;
+    const CMD_DEFAULT_DEVICE: u32 = 100;
+    /// Plus the device's index in the list (up to 99 devices).
+    const CMD_DEVICE: u32 = 101;
+    const MAX_DEVICES: usize = 99;
+    /// Plus the index in [`BUFFER_CHOICES`].
+    const CMD_BUFFER: u32 = 300;
+    const BUFFER_CHOICES: [f64; 8] = [20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0, 120.0];
+
+    /// Shows the right-click menu and returns what was picked.
+    fn show_menu(
+        window: &Window,
+        presenter: &Presenter,
+        audio: Option<&AudioBuffer>,
+        controls: &Controls,
+    ) -> Option<Action> {
+        let mut items = Vec::new();
+        let mut devices = Vec::new();
+        if let Some(a) = audio {
+            // Output device.
+            let current = controls.settings.audio_device.as_deref();
+            let mut outputs = vec![
+                MenuItem::command(CMD_DEFAULT_DEVICE, "Windows default device")
+                    .checked(current.is_none()),
+                MenuItem::Separator,
+            ];
+            match sound::list_devices() {
+                Ok(names) => {
+                    let picked = current.and_then(|wanted| pick_device(&names, wanted));
+                    for (i, name) in names.iter().enumerate().take(MAX_DEVICES) {
+                        outputs.push(
+                            MenuItem::command(CMD_DEVICE + i as u32, name.as_str())
+                                .checked(picked == Some(i)),
+                        );
+                    }
+                    if let (Some(wanted), None) = (current, picked) {
+                        outputs.push(
+                            MenuItem::note(format!("{wanted} (not connected)")).checked(true),
+                        );
+                    }
+                    devices = names;
+                }
+                Err(e) => outputs.push(MenuItem::note(format!("Couldn't list the devices: {e}"))),
+            }
+            items.push(MenuItem::Submenu {
+                text: format!("Audio output: {}", current.unwrap_or("Windows default")),
+                items: outputs,
+            });
+
+            // Buffer size.
+            let target = a.target_ms();
+            let mut buffers = vec![
+                MenuItem::note("Smaller = less delay, bigger = fewer dropouts"),
+                MenuItem::Separator,
+            ];
+            let mut matched = false;
+            for (i, ms) in BUFFER_CHOICES.iter().enumerate() {
+                let on = (target - ms).abs() < 0.5;
+                matched |= on;
+                let label = if *ms == settings::DEFAULT_AUDIO_BUFFER_MS {
+                    format!("{ms:.0} ms (default)")
+                } else {
+                    format!("{ms:.0} ms")
+                };
+                buffers.push(MenuItem::command(CMD_BUFFER + i as u32, label).checked(on));
+            }
+            if !matched {
+                buffers.push(
+                    MenuItem::note(format!("{target:.0} ms (set with the [ ] keys)")).checked(true),
+                );
+            }
+            buffers.push(MenuItem::Separator);
+            buffers.push(MenuItem::note(
+                "Fine-tune in 5 ms steps with the [ and ] keys",
+            ));
+            items.push(MenuItem::Submenu {
+                text: format!("Audio buffer: {target:.0} ms"),
+                items: buffers,
+            });
+
+            items.push(MenuItem::command(CMD_MUTE, "Mute (the stream too)\tM").checked(a.muted()));
+            items.push(
+                MenuItem::command(CMD_AUTO_SYNC, "Auto sync video to audio\tS")
+                    .checked(controls.sync.auto),
+            );
+        } else {
+            items.push(MenuItem::note("Audio is off (--no-audio)"));
+        }
+        items.push(MenuItem::Separator);
+        items.push(
+            MenuItem::command(CMD_TEARING, "Tearing (lowest video delay)\tV")
+                .checked(presenter.allow_tearing)
+                .enabled(presenter.tearing_supported()),
+        );
+        items.push(MenuItem::command(CMD_ROTATE, "Rotate 90°\tR"));
+        items.push(MenuItem::command(CMD_COLOR_RANGE, "Switch color range\tC"));
+        items.push(
+            MenuItem::command(CMD_FULLSCREEN, "Fullscreen\tF11").checked(window.is_fullscreen()),
+        );
+
+        Some(match window.popup_menu(&items)? {
+            CMD_FULLSCREEN => Action::Fullscreen,
+            CMD_ROTATE => Action::Rotate,
+            CMD_COLOR_RANGE => Action::ColorRange,
+            CMD_TEARING => Action::Tearing,
+            CMD_MUTE => Action::Mute,
+            CMD_AUTO_SYNC => Action::AutoSync,
+            CMD_DEFAULT_DEVICE => Action::AudioDevice(None),
+            id if (CMD_DEVICE..CMD_DEVICE + MAX_DEVICES as u32).contains(&id) => {
+                Action::AudioDevice(Some(devices.get((id - CMD_DEVICE) as usize)?.clone()))
+            }
+            id if (CMD_BUFFER..CMD_BUFFER + BUFFER_CHOICES.len() as u32).contains(&id) => {
+                Action::AudioBuffer(BUFFER_CHOICES[(id - CMD_BUFFER) as usize])
+            }
+            _ => return None,
+        })
     }
 
     /// Delays the video so it arrives on screen when its sound plays.

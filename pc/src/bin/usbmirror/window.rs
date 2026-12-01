@@ -3,8 +3,9 @@
 
 use std::sync::Mutex;
 
+use windows::core::PCWSTR;
 use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -14,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum WindowEvent {
     Resized(u32, u32),
     Key(u16),
+    /// Right-click (or the keyboard's menu key): show the settings menu.
+    Menu,
     Redraw,
     Close,
 }
@@ -22,6 +25,106 @@ static EVENTS: Mutex<Vec<WindowEvent>> = Mutex::new(Vec::new());
 
 fn push(event: WindowEvent) {
     EVENTS.lock().unwrap().push(event);
+}
+
+/// One entry of a right-click menu.
+pub enum MenuItem {
+    Command {
+        id: u32,
+        text: String,
+        checked: bool,
+        enabled: bool,
+    },
+    Separator,
+    Submenu {
+        text: String,
+        items: Vec<MenuItem>,
+    },
+}
+
+impl MenuItem {
+    pub fn command(id: u32, text: impl Into<String>) -> MenuItem {
+        MenuItem::Command {
+            id,
+            text: text.into(),
+            checked: false,
+            enabled: true,
+        }
+    }
+
+    pub fn checked(self, on: bool) -> MenuItem {
+        match self {
+            MenuItem::Command {
+                id, text, enabled, ..
+            } => MenuItem::Command {
+                id,
+                text,
+                checked: on,
+                enabled,
+            },
+            other => other,
+        }
+    }
+
+    pub fn enabled(self, on: bool) -> MenuItem {
+        match self {
+            MenuItem::Command {
+                id, text, checked, ..
+            } => MenuItem::Command {
+                id,
+                text,
+                checked,
+                enabled: on,
+            },
+            other => other,
+        }
+    }
+
+    /// A greyed-out line of information.
+    pub fn note(text: impl Into<String>) -> MenuItem {
+        MenuItem::command(0, text).enabled(false)
+    }
+}
+
+/// Menu text: a lone `&` would underline the next letter, and a tab splits
+/// off the right-aligned shortcut column.
+fn menu_text(text: &str) -> HSTRING {
+    let (label, shortcut) = text.split_once('\t').unwrap_or((text, ""));
+    let label = label.replace('&', "&&");
+    if shortcut.is_empty() {
+        HSTRING::from(label)
+    } else {
+        HSTRING::from(format!("{label}\t{shortcut}"))
+    }
+}
+
+unsafe fn build_menu(items: &[MenuItem]) -> Result<HMENU> {
+    let menu = CreatePopupMenu()?;
+    for item in items {
+        match item {
+            MenuItem::Command {
+                id,
+                text,
+                checked,
+                enabled,
+            } => {
+                let mut flags = MF_STRING;
+                if *checked {
+                    flags |= MF_CHECKED;
+                }
+                if !*enabled {
+                    flags |= MF_GRAYED;
+                }
+                AppendMenuW(menu, flags, *id as usize, &menu_text(text))?;
+            }
+            MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?,
+            MenuItem::Submenu { text, items } => {
+                let sub = build_menu(items)?;
+                AppendMenuW(menu, MF_POPUP, sub.0 as usize, &menu_text(text))?;
+            }
+        }
+    }
+    Ok(menu)
 }
 
 pub struct Window {
@@ -107,6 +210,37 @@ impl Window {
         )
     }
 
+    /// Shows a menu at the mouse pointer and returns the chosen command id.
+    /// Popup menus are separate windows, so window capture (Discord, OBS)
+    /// doesn't show them, but the picture pauses while the menu is open.
+    pub fn popup_menu(&self, items: &[MenuItem]) -> Option<u32> {
+        unsafe {
+            let menu = match build_menu(items) {
+                Ok(menu) => menu,
+                Err(e) => {
+                    eprintln!("cannot show the menu: {e}");
+                    return None;
+                }
+            };
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            // Without this the menu doesn't close when you click elsewhere.
+            let _ = SetForegroundWindow(self.hwnd);
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                at.x,
+                at.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            // Destroys the submenus too.
+            let _ = DestroyMenu(menu);
+            (chosen.0 > 0).then_some(chosen.0 as u32)
+        }
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         self.windowed.is_some()
     }
@@ -178,6 +312,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 push(WindowEvent::Key(wparam.0 as u16));
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            // Handled here rather than via WM_CONTEXTMENU so a right-click
+            // on the title bar still opens Windows' own window menu.
+            WM_RBUTTONUP => {
+                push(WindowEvent::Menu);
+                LRESULT(0)
+            }
+            // From the keyboard (menu key / Shift+F10) the position is -1, -1.
+            WM_CONTEXTMENU if lparam.0 as u32 == u32::MAX => {
+                push(WindowEvent::Menu);
+                LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
                 push(WindowEvent::Key(VK_DOUBLE_CLICK));

@@ -84,10 +84,17 @@ as one of them.
    when you stop and restart it.
 3. Switch to the game on the iPad.
 
+**Right-click the picture** for the settings menu: audio output device, audio
+buffer, mute, sync, tearing, rotation, color range and fullscreen. The audio
+device and buffer are remembered in `usbmirror-settings.txt` next to
+`usbmirror.exe`. The menu doesn't appear in a Discord or OBS window capture,
+but the picture pauses while it's open.
+
 | Key | Action |
 |---|---|
 | F11 or double-click | Fullscreen on/off (Esc leaves) |
-| M | Mute the PC's copy of the audio on/off |
+| Right-click | Settings menu |
+| M | Mute the PC's copy of the audio on/off (the stream gets silence too) |
 | S | Automatic audio/video sync on/off (on by default) |
 | `,` and `.` | Video delay -/+ 5 ms (turns automatic sync off) |
 | `[` and `]` | Audio buffer -/+ 5 ms (smaller = less delay, more risk of dropouts) |
@@ -122,8 +129,13 @@ USB Mirror - 60 fps | 29.4 Mbit/s | video 12.8 ms (encode 10.1, max 15) | audio 
 The iPad keeps playing the game sound itself. The viewer also plays a copy on
 the PC, by default on Windows' default playback device.
 
-- `usbmirror.exe --list-audio-devices` lists playback devices;
-  `usbmirror.exe --audio-device "Name"` picks one (part of the name is enough).
+- Pick the device in the right-click menu > **Audio output**. It switches
+  straight away and is remembered. If that device is unplugged, the viewer
+  waits for it to come back (pick another, or "Windows default", meanwhile).
+- `usbmirror.exe --list-audio-devices` lists playback devices.
+  `--audio-device "Name"` (part of the name is enough) and `--audio-buffer MS`
+  override the saved choice every time the viewer starts, so leave them out
+  of shortcuts if you use the menu.
 - **For streaming without hearing an echo:** send the viewer's audio to a
   device you don't listen to (for example a virtual cable, or a monitor's
   HDMI output with nothing connected). Discord's "share window with sound" and
@@ -131,7 +143,7 @@ the PC, by default on Windows' default playback device.
   whichever device it plays on.
 - **Listening on the PC (DAC + IEMs):** possible, but this copy is about
   60-80 ms behind the iPad's own sound, which matters for a rhythm game. If
-  you try it, lower the buffer with `[` (or `--audio-buffer 25`) and set the
+  you try it, lower the buffer (right-click > Audio buffer) and set the
   game's audio timing offset to compensate.
 - `--no-audio` turns the PC's copy off completely.
 
@@ -156,8 +168,9 @@ Close the viewer first: only one program can be connected at a time.
 | Picture sideways or upside down | Press R. |
 | Colors look washed out or too dark | Press C. |
 | Tear lines in the picture | Tearing is off by default; if you see them, check the title bar doesn't say "tearing" (V toggles it). |
-| No sound on the PC | Check the console for `audio:` lines; try `--audio-device` with another device. |
-| Crackling or gaps in the sound | Raise the audio buffer with `]` (the title shows dropouts). |
+| No sound on the PC | Check the console for `audio:` lines; pick another device with right-click > Audio output. |
+| Crackling or gaps in the sound | Raise the audio buffer (right-click > Audio buffer, the title shows dropouts). |
+| Menu choices are forgotten | The shortcut still has `--audio-device` / `--audio-buffer`, which win at every start. Remove them. |
 | `cannot reach the usbmux service` | Install iTunes or Apple Devices (step 2). |
 | `no iPad connected by USB` | Check the cable, unlock the iPad, tap Trust. `usbmirror-probe --list` shows what the PC sees. |
 | `connection refused` (probe) | The broadcast isn't running. Start it (step 4.1). |

@@ -4,9 +4,10 @@
 //! it to the device's rate. The buffer is kept small (~10 ms) because the
 //! jitter buffer in [`usbmirror::audio::AudioBuffer`] already absorbs arrival
 //! jitter. If the device disappears (DAC unplugged) it retries every second.
+//! The device can be changed while playing (right-click menu).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -20,6 +21,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use usbmirror::audio::AudioBuffer;
+
+use crate::settings::pick_device;
 
 /// IEEE float samples (WAVE_FORMAT_IEEE_FLOAT).
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -48,23 +51,25 @@ unsafe fn device_name(device: &IMMDevice) -> String {
         .unwrap_or_else(|_| "(unknown device)".into())
 }
 
-/// The default playback device, or the first whose name contains `wanted`
-/// (case-insensitive).
+/// The default playback device, or the one `wanted` names (see
+/// [`pick_device`]).
 unsafe fn find_device(wanted: Option<&str>) -> Result<(IMMDevice, String)> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     if let Some(wanted) = wanted {
-        let wanted = wanted.to_lowercase();
         let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let mut found = Vec::new();
         for i in 0..devices.GetCount()? {
             let device = devices.Item(i)?;
-            let name = device_name(&device);
-            if name.to_lowercase().contains(&wanted) {
-                return Ok((device, name));
-            }
+            found.push((device_name(&device), device));
+        }
+        let names: Vec<String> = found.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(i) = pick_device(&names, wanted) {
+            let (name, device) = found.swap_remove(i);
+            return Ok((device, name));
         }
         return Err(windows::core::Error::new(
             windows::Win32::Foundation::E_INVALIDARG,
-            format!("no playback device named like \"{wanted}\" (see --list-audio-devices)"),
+            format!("playback device \"{wanted}\" not found (unplugged?). Right-click the picture to pick another"),
         ));
     }
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -73,49 +78,76 @@ unsafe fn find_device(wanted: Option<&str>) -> Result<(IMMDevice, String)> {
 }
 
 pub struct AudioOutput {
-    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    stop: AtomicBool,
+    /// The chosen device; `None` follows the Windows default.
+    device: Mutex<Option<String>>,
+    /// Bumped on every device change so the playing stream lets go.
+    generation: AtomicU64,
+}
+
+impl Shared {
+    fn changed_since(&self, generation: u64) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.generation.load(Ordering::Relaxed) != generation
+    }
 }
 
 impl AudioOutput {
     pub fn start(buffer: Arc<AudioBuffer>, device: Option<String>) -> AudioOutput {
-        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            device: Mutex::new(device),
+            generation: AtomicU64::new(0),
+        });
         let thread = {
-            let stop = Arc::clone(&stop);
+            let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("usbmirror-audio".into())
-                .spawn(move || run(buffer, device, stop))
+                .spawn(move || run(buffer, shared))
                 .expect("spawning audio thread")
         };
         AudioOutput {
-            stop,
+            shared,
             thread: Some(thread),
         }
+    }
+
+    /// Moves playback to another device (`None` = the Windows default).
+    /// Returns at once; the audio thread switches within ~200 ms.
+    pub fn set_device(&self, device: Option<String>) {
+        *self.shared.device.lock().unwrap() = device;
+        self.shared.generation.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl Drop for AudioOutput {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-fn run(buffer: Arc<AudioBuffer>, device: Option<String>, stop: Arc<AtomicBool>) {
+fn run(buffer: Arc<AudioBuffer>, shared: Arc<Shared>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut last_error = String::new();
-    while !stop.load(Ordering::Relaxed) {
+    while !shared.stop.load(Ordering::Relaxed) {
         let rate = buffer.sample_rate();
         if rate == 0 {
             // No audio has arrived yet.
             thread::sleep(Duration::from_millis(50));
             continue;
         }
-        match unsafe { play(&buffer, rate, device.as_deref(), &stop) } {
+        let generation = shared.generation.load(Ordering::Relaxed);
+        let device = shared.device.lock().unwrap().clone();
+        match unsafe { play(&buffer, rate, device.as_deref(), &shared, generation) } {
             Ok(()) => last_error.clear(),
             Err(e) => {
                 let message = format!("audio output: {e}");
@@ -123,7 +155,14 @@ fn run(buffer: Arc<AudioBuffer>, device: Option<String>, stop: Arc<AtomicBool>) 
                     eprintln!("{message} (retrying every second)");
                     last_error = message;
                 }
-                thread::sleep(Duration::from_secs(1));
+                // Wait a second, but react at once to a new device choice.
+                for _ in 0..20 {
+                    if shared.changed_since(generation) {
+                        last_error.clear();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
@@ -134,7 +173,8 @@ unsafe fn play(
     buffer: &AudioBuffer,
     rate: u32,
     device: Option<&str>,
-    stop: &AtomicBool,
+    shared: &Shared,
+    generation: u64,
 ) -> Result<()> {
     let (device, name) = find_device(device)?;
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -171,7 +211,7 @@ unsafe fn play(
         // Audio that piled up while there was no output would only add delay.
         buffer.output_restarted();
         client.Start()?;
-        while !stop.load(Ordering::Relaxed) && buffer.sample_rate() == rate {
+        while !shared.changed_since(generation) && buffer.sample_rate() == rate {
             WaitForSingleObject(event, 200);
             let padding = client.GetCurrentPadding()?;
             let free = size.saturating_sub(padding);
