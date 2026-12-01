@@ -8,9 +8,11 @@
 //!   delivers ~23 ms chunks), and it plays very slightly faster or slower
 //!   (at most ±0.5%) to follow the difference between the iPad's and the
 //!   PC's audio clocks, so long sessions neither run dry nor build up delay.
+//!   The in-between samples come from a 48-tap windowed-sinc interpolator,
+//!   which keeps the treble intact (linear interpolation would dull it).
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::proto::AudioPcm;
 
@@ -142,6 +144,78 @@ const TRIM_EXCESS_MS: f64 = 150.0;
 const GAIN: f64 = 0.2;
 const MAX_SPEED_CHANGE: f64 = 0.005;
 
+/// Interpolation kernel: frames used on each side of the read position.
+const HALF_TAPS: usize = 24;
+const TAPS: usize = HALF_TAPS * 2;
+/// Fractional positions the kernel is precomputed for.
+const PHASES: usize = 512;
+/// Cutoff as a fraction of Nyquist (19.8 kHz at 44.1 kHz).
+const CUTOFF: f64 = 0.9;
+const KAISER_BETA: f64 = 8.0;
+
+/// Zeroth-order modified Bessel function, for the Kaiser window.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half = x / 2.0;
+    for k in 1..50 {
+        term *= (half / k as f64) * (half / k as f64);
+        sum += term;
+        if term < 1e-12 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// `PHASES + 1` rows of `TAPS` coefficients. Row `p` interpolates at
+/// fraction `p / PHASES` past frame `idx`, using frames
+/// `idx - (HALF_TAPS - 1) ..= idx + HALF_TAPS`. Each row sums to 1.
+fn kernel() -> &'static [f32] {
+    static KERNEL: OnceLock<Vec<f32>> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let mut table = Vec::with_capacity((PHASES + 1) * TAPS);
+        let i0_beta = bessel_i0(KAISER_BETA);
+        for p in 0..=PHASES {
+            let frac = p as f64 / PHASES as f64;
+            let row: Vec<f64> = (0..TAPS)
+                .map(|k| {
+                    let x = k as f64 - (HALF_TAPS - 1) as f64 - frac;
+                    let sinc = if x == 0.0 {
+                        1.0
+                    } else {
+                        let a = std::f64::consts::PI * CUTOFF * x;
+                        a.sin() / a
+                    };
+                    let t = x / HALF_TAPS as f64;
+                    let window = if t.abs() >= 1.0 {
+                        0.0
+                    } else {
+                        bessel_i0(KAISER_BETA * (1.0 - t * t).sqrt()) / i0_beta
+                    };
+                    sinc * window
+                })
+                .collect();
+            let sum: f64 = row.iter().sum();
+            table.extend(row.iter().map(|v| (v / sum) as f32));
+        }
+        table
+    })
+}
+
+/// Interpolates channel `ch` of interleaved stereo at `idx + frac`.
+/// Needs `idx >= HALF_TAPS - 1` and `idx + HALF_TAPS` frames available.
+fn interpolate(samples: &VecDeque<f32>, idx: usize, frac: f64, ch: usize) -> f32 {
+    let phase = (frac * PHASES as f64).round() as usize;
+    let coeffs = &kernel()[phase * TAPS..(phase + 1) * TAPS];
+    let first = idx + 1 - HALF_TAPS;
+    coeffs
+        .iter()
+        .enumerate()
+        .map(|(k, c)| c * samples[(first + k) * 2 + ch])
+        .sum()
+}
+
 impl AudioBuffer {
     pub fn new(target_ms: f64) -> Self {
         AudioBuffer {
@@ -192,7 +266,7 @@ impl AudioBuffer {
         if frames > limit {
             let drop = (frames - target) * 2;
             s.samples.drain(..drop);
-            s.pos = 0.0;
+            s.pos = (HALF_TAPS - 1) as f64;
             s.level_avg = target as f64;
             s.trimmed += 1;
         }
@@ -216,7 +290,8 @@ impl AudioBuffer {
             }
             s.primed = true;
             s.level_avg = available as f64;
-            s.pos = 0.0;
+            // The first frames serve as the interpolator's history.
+            s.pos = (HALF_TAPS - 1) as f64;
         }
 
         // Follow the buffer level with a ~1 s average, then nudge the speed.
@@ -231,21 +306,20 @@ impl AudioBuffer {
         let mut written = 0;
         for i in 0..n {
             let idx = pos as usize;
-            if idx + 1 >= available {
+            if idx + HALF_TAPS >= available {
                 break;
             }
             if !muted {
-                let frac = (pos - idx as f64) as f32;
+                let frac = pos - idx as f64;
                 for ch in 0..2 {
-                    let a = s.samples[idx * 2 + ch];
-                    let b = s.samples[idx * 2 + 2 + ch];
-                    out[i * 2 + ch] = a + (b - a) * frac;
+                    out[i * 2 + ch] = interpolate(&s.samples, idx, frac, ch);
                 }
             }
             pos += speed;
             written += 1;
         }
-        let consumed = (pos as usize).min(available);
+        // Keep HALF_TAPS - 1 frames of history behind the read position.
+        let consumed = (pos as usize).saturating_sub(HALF_TAPS - 1).min(available);
         s.samples.drain(..consumed * 2);
         s.pos = pos - consumed as f64;
         if written < n {
@@ -278,6 +352,20 @@ impl AudioBuffer {
 
     pub fn muted(&self) -> bool {
         self.state.lock().unwrap().muted
+    }
+
+    /// The sound card (re)started, e.g. after switching device: audio that
+    /// piled up meanwhile would only add delay, so cut back to the target.
+    pub fn output_restarted(&self) {
+        let mut s = self.state.lock().unwrap();
+        let target = s.target_frames() + HALF_TAPS;
+        let frames = s.samples.len() / 2;
+        if frames > target {
+            s.samples.drain(..(frames - target) * 2);
+            s.pos = (HALF_TAPS - 1) as f64;
+            s.level_avg = target as f64;
+            s.trimmed += 1;
+        }
     }
 
     /// Drops everything buffered (new connection).
@@ -370,6 +458,9 @@ mod tests {
     fn simulate(drift: f64, minutes: f64, target_ms: f64) -> (AudioBuffer, f64) {
         let rate = 44_100u32;
         let buf = AudioBuffer::new(target_ms);
+        // Only the buffer level matters here; muting skips the (slow in
+        // debug builds) interpolation but consumes exactly the same.
+        buf.set_muted(true);
         let packet = vec![0.25f32; 1024 * 2];
         let packet_period = 1024.0 / (rate as f64 * (1.0 + drift));
         let pull_period = 0.010;
@@ -448,12 +539,62 @@ mod tests {
         assert!(out.iter().all(|&v| v == 0.0));
         buf.push(44_100, &vec![0.5f32; 1024 * 2], None); // now 46 ms
         buf.pull(&mut out);
-        assert!(out.iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        assert!(out.iter().all(|&v| (v - 0.5).abs() < 1e-4));
         for _ in 0..10 {
             buf.pull(&mut out);
         }
         assert_eq!(buf.stats().underruns, 1);
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    /// Gain of the interpolator for a sine of `freq` Hz, sampled at
+    /// half-sample offsets (the worst case for treble loss).
+    fn gain_at(freq: f64) -> f64 {
+        let rate = 44_100.0;
+        let frames = 4096;
+        let mut samples = VecDeque::new();
+        for i in 0..frames {
+            let v = (i as f64 / rate * freq * std::f64::consts::TAU).sin() as f32;
+            samples.push_back(v);
+            samples.push_back(v);
+        }
+        let mut peak = 0f64;
+        for idx in 1000..3000 {
+            peak = peak.max(interpolate(&samples, idx, 0.5, 0).abs() as f64);
+        }
+        peak
+    }
+
+    #[test]
+    fn interpolation_keeps_treble() {
+        // Linear interpolation would give cos(pi * f / fs): 0.48 at 15 kHz.
+        for (freq, min) in [
+            (1_000.0, 0.999),
+            (10_000.0, 0.99),
+            (15_000.0, 0.97),
+            (17_000.0, 0.93),
+        ] {
+            let g = gain_at(freq);
+            assert!(g > min && g < 1.01, "{freq} Hz: gain {g:.3}");
+        }
+        // Content near Nyquist is filtered out rather than aliased.
+        assert!(gain_at(21_500.0) < 0.1);
+    }
+
+    #[test]
+    fn restart_cuts_backlog() {
+        let buf = AudioBuffer::new(40.0);
+        let mut out = vec![0f32; 441 * 2];
+        for _ in 0..3 {
+            buf.push(44_100, &vec![0.1f32; 1024 * 2], None);
+        }
+        buf.pull(&mut out);
+        for _ in 0..4 {
+            buf.push(44_100, &vec![0.1f32; 1024 * 2], None); // +93 ms, under the trim limit
+        }
+        buf.output_restarted();
+        let frames = buf.state.lock().unwrap().samples.len() / 2;
+        assert!(frames <= 1764 + HALF_TAPS, "{frames} frames left");
     }
 
     #[test]

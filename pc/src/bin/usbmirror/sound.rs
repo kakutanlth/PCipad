@@ -168,6 +168,8 @@ unsafe fn play(
             "audio: playing on \"{name}\" ({rate} Hz, {:.0} ms device buffer)",
             size as f64 / rate as f64 * 1e3
         );
+        // Audio that piled up while there was no output would only add delay.
+        buffer.output_restarted();
         client.Start()?;
         while !stop.load(Ordering::Relaxed) && buffer.sample_rate() == rate {
             WaitForSingleObject(event, 200);
