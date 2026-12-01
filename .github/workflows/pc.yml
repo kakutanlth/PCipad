@@ -26,5 +26,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: usbmirror-windows
-          path: pc/target/release/usbmirror-probe.exe
+          path: |
+            pc/target/release/usbmirror.exe
+            pc/target/release/usbmirror-probe.exe
           if-no-files-found: error

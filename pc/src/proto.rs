@@ -5,7 +5,9 @@ use std::io::{self, Read};
 
 /// TCP port the broadcast extension listens on (on the iPad's loopback).
 pub const DEFAULT_PORT: u16 = 7655;
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+/// `VideoFrame::codec`: H.264 Annex B byte stream, SPS/PPS before each keyframe.
+pub const CODEC_H264_ANNEX_B: u8 = 1;
 pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
 /// Message type bytes.
@@ -19,9 +21,42 @@ pub mod kind {
     pub const BENCH_DONE: u8 = 0x06;
     pub const EVENT: u8 = 0x07;
     pub const STATS: u8 = 0x08;
+    pub const VIDEO_FRAME: u8 = 0x09;
     // PC -> iPad
     pub const PING: u8 = 0x81;
     pub const BENCH_REQUEST: u8 = 0x82;
+    pub const REQUEST_KEYFRAME: u8 = 0x83;
+}
+
+/// One encoded video frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrame {
+    /// When the extension received the frame from ReplayKit (iPad clock).
+    pub capture_ns: u64,
+    /// When the extension sent it (iPad clock).
+    pub sent_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    /// CGImagePropertyOrientation (1 = up, 3 = 180°, 6 = 90° CW, 8 = 90° CCW).
+    pub orientation: u32,
+    /// Time spent in the iPad's hardware encoder.
+    pub encode_us: u32,
+    pub codec: u8,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+/// Encoder fields appended to STATS by protocol v2 extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoStats {
+    /// Video frames and bytes sent during the last second.
+    pub frames_sent: u32,
+    pub bytes_sent: u32,
+    /// Frames skipped because the encoder already held its maximum.
+    pub encoder_skipped: u32,
+    pub encode_avg_us: u32,
+    /// Apple's low-latency rate control is active.
+    pub low_latency: bool,
 }
 
 /// Metadata for one captured video frame.
@@ -102,7 +137,11 @@ pub enum Message {
     Stats {
         memory_bytes: u64,
         dropped: u32,
+        /// Absent when the iPad app predates video (protocol v1).
+        video: Option<VideoStats>,
     },
+    VideoFrame(VideoFrame),
+    RequestKeyframe,
     Ping {
         nonce: u64,
     },
@@ -124,6 +163,8 @@ impl Message {
             Message::BenchDone { .. } => kind::BENCH_DONE,
             Message::Event(_) => kind::EVENT,
             Message::Stats { .. } => kind::STATS,
+            Message::VideoFrame(_) => kind::VIDEO_FRAME,
+            Message::RequestKeyframe => kind::REQUEST_KEYFRAME,
             Message::Ping { .. } => kind::PING,
             Message::BenchRequest { .. } => kind::BENCH_REQUEST,
             Message::Unknown(k) => *k,
@@ -167,10 +208,31 @@ impl Message {
             Message::Stats {
                 memory_bytes,
                 dropped,
+                video,
             } => {
                 put_u64(&mut p, *memory_bytes);
                 put_u32(&mut p, *dropped);
+                if let Some(v) = video {
+                    put_u32(&mut p, v.frames_sent);
+                    put_u32(&mut p, v.bytes_sent);
+                    put_u32(&mut p, v.encoder_skipped);
+                    put_u32(&mut p, v.encode_avg_us);
+                    p.push(v.low_latency as u8);
+                }
             }
+            Message::VideoFrame(v) => {
+                p.reserve(VIDEO_FRAME_HEADER + v.data.len());
+                put_u64(&mut p, v.capture_ns);
+                put_u64(&mut p, v.sent_ns);
+                put_u32(&mut p, v.width);
+                put_u32(&mut p, v.height);
+                put_u32(&mut p, v.orientation);
+                put_u32(&mut p, v.encode_us);
+                p.push(v.codec);
+                p.push(v.keyframe as u8);
+                p.extend_from_slice(&v.data);
+            }
+            Message::RequestKeyframe => {}
             Message::Ping { nonce } => put_u64(&mut p, *nonce),
             Message::BenchRequest { megabytes } => put_u32(&mut p, *megabytes),
             Message::Unknown(_) => {}
@@ -218,7 +280,30 @@ impl Message {
             kind::STATS => Message::Stats {
                 memory_bytes: f.u64()?,
                 dropped: f.u32()?,
+                video: if f.remaining() >= 17 {
+                    Some(VideoStats {
+                        frames_sent: f.u32()?,
+                        bytes_sent: f.u32()?,
+                        encoder_skipped: f.u32()?,
+                        encode_avg_us: f.u32()?,
+                        low_latency: f.u8()? != 0,
+                    })
+                } else {
+                    None
+                },
             },
+            kind::VIDEO_FRAME => Message::VideoFrame(VideoFrame {
+                capture_ns: f.u64()?,
+                sent_ns: f.u64()?,
+                width: f.u32()?,
+                height: f.u32()?,
+                orientation: f.u32()?,
+                encode_us: f.u32()?,
+                codec: f.u8()?,
+                keyframe: f.u8()? & 1 != 0,
+                data: payload[VIDEO_FRAME_HEADER..].to_vec(),
+            }),
+            kind::REQUEST_KEYFRAME => Message::RequestKeyframe,
             kind::PING => Message::Ping { nonce: f.u64()? },
             kind::BENCH_REQUEST => Message::BenchRequest {
                 megabytes: f.u32()?,
@@ -227,6 +312,9 @@ impl Message {
         })
     }
 }
+
+/// Size of the VIDEO_FRAME fields before the encoded data.
+const VIDEO_FRAME_HEADER: usize = 34;
 
 /// Builds a length-prefixed frame.
 pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -301,6 +389,9 @@ impl Fields<'_> {
         self.off += N;
         Ok(bytes.try_into().unwrap())
     }
+    fn remaining(&self) -> usize {
+        self.p.len().saturating_sub(self.off)
+    }
     fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take::<1>()?[0])
     }
@@ -357,7 +448,31 @@ mod tests {
         round_trip(Message::Stats {
             memory_bytes: 12 << 20,
             dropped: 3,
+            video: None,
         });
+        round_trip(Message::Stats {
+            memory_bytes: 12 << 20,
+            dropped: 3,
+            video: Some(VideoStats {
+                frames_sent: 60,
+                bytes_sent: 3_750_000,
+                encoder_skipped: 1,
+                encode_avg_us: 4200,
+                low_latency: true,
+            }),
+        });
+        round_trip(Message::VideoFrame(VideoFrame {
+            capture_ns: 1,
+            sent_ns: 2,
+            width: 1920,
+            height: 1440,
+            orientation: 3,
+            encode_us: 4000,
+            codec: CODEC_H264_ANNEX_B,
+            keyframe: true,
+            data: vec![0, 0, 0, 1, 0x67, 0x64],
+        }));
+        round_trip(Message::RequestKeyframe);
         round_trip(Message::Ping { nonce: 5 });
         round_trip(Message::BenchRequest { megabytes: 100 });
     }
@@ -389,6 +504,32 @@ mod tests {
             frames: 0,
         });
         assert_eq!(a.encode().len(), 5 + 45);
+    }
+
+    #[test]
+    fn video_frame_matches_the_swift_layout() {
+        let v = Message::VideoFrame(VideoFrame {
+            capture_ns: 0,
+            sent_ns: 0,
+            width: 0,
+            height: 0,
+            orientation: 0,
+            encode_us: 0,
+            codec: 1,
+            keyframe: true,
+            data: vec![9; 10],
+        });
+        let b = v.encode();
+        assert_eq!(b.len(), 5 + 34 + 10);
+        assert_eq!(b[4], kind::VIDEO_FRAME);
+        assert_eq!(&b[5 + 32..5 + 34], &[1, 1]); // codec, flags
+                                                 // STATS from the v2 extension: 8 + 4 + 4*4 + 1 bytes.
+        let st = Message::Stats {
+            memory_bytes: 0,
+            dropped: 0,
+            video: Some(VideoStats::default()),
+        };
+        assert_eq!(st.encode().len(), 5 + 29);
     }
 
     #[test]

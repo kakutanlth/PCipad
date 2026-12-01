@@ -5,12 +5,14 @@
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use plist::{Dictionary, Value};
-use usbmirror::proto::{self, AudioMeta, AudioSource, Message, VideoMeta};
+use usbmirror::client::{Client, ClientOptions, Connection, FrameQueue};
+use usbmirror::proto::{self, AudioMeta, AudioSource, Message, VideoFrame, VideoMeta, VideoStats};
 use usbmirror::usbmux::{self, Mux};
 
 const DEVICE_ID: u64 = 7;
@@ -18,21 +20,43 @@ const UDID: &str = "00008103-FAKE0000FAKE0000";
 /// The fake iPad's clock runs 5 s ahead of ours, to exercise clock sync.
 const CLOCK_OFFSET_NS: u64 = 5_000_000_000;
 
-/// Starts a fake usbmux service. `connect_result` is what it answers to
-/// `Connect` (0 = success, 3 = nothing listening on the iPad).
+/// How the fake behaves.
+#[derive(Clone, Default)]
+struct Fake {
+    /// Answer to `Connect`: 0 = success, 3 = nothing listening on the iPad.
+    connect_result: u64,
+    /// Send encoded VIDEO_FRAMEs (protocol v2) instead of VIDEO_META (v1).
+    encoded_video: bool,
+    /// Close each connection after this long, like stopping the broadcast.
+    close_after: Option<Duration>,
+    /// Counters the tests read.
+    connects: Arc<AtomicUsize>,
+    keyframe_requests: Arc<AtomicUsize>,
+}
+
+/// Starts a fake usbmux service (protocol v1 iPad) and returns its address.
 fn start_fake(connect_result: u64) -> String {
+    start(Fake {
+        connect_result,
+        ..Fake::default()
+    })
+}
+
+fn start(fake: Fake) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { return };
-            thread::spawn(move || serve_usbmux(conn, connect_result));
+            let fake = fake.clone();
+            thread::spawn(move || serve_usbmux(conn, fake));
         }
     });
     address
 }
 
-fn serve_usbmux(mut conn: TcpStream, connect_result: u64) {
+fn serve_usbmux(mut conn: TcpStream, fake: Fake) {
+    let connect_result = fake.connect_result;
     // Like the real extension (and usbmux), don't batch small writes.
     conn.set_nodelay(true).unwrap();
     let Ok((tag, req)) = usbmux::read_message(&mut conn) else {
@@ -72,7 +96,8 @@ fn serve_usbmux(mut conn: TcpStream, connect_result: u64) {
             resp.insert("Number".into(), code.into());
             usbmux::write_message(&mut conn, tag, &resp).unwrap();
             if code == 0 {
-                fake_ipad(conn);
+                fake.connects.fetch_add(1, Ordering::SeqCst);
+                fake_ipad(conn, &fake);
             }
         }
         _ => {}
@@ -82,8 +107,9 @@ fn serve_usbmux(mut conn: TcpStream, connect_result: u64) {
 /// Behaves like the broadcast extension: hello, then ~60 fps video metadata,
 /// ~47/s app audio metadata, stats once a second, and answers pings and
 /// throughput requests. Runs until the PC disconnects.
-fn fake_ipad(conn: TcpStream) {
+fn fake_ipad(conn: TcpStream, fake: &Fake) {
     let start = Instant::now();
+    let force_keyframe = Arc::new(AtomicBool::new(true));
     let device_ns = move || start.elapsed().as_nanos() as u64 + CLOCK_OFFSET_NS;
     let writer = Arc::new(Mutex::new(conn.try_clone().unwrap()));
     let send = {
@@ -97,6 +123,8 @@ fn fake_ipad(conn: TcpStream) {
 
     {
         let send = send.clone();
+        let force_keyframe = Arc::clone(&force_keyframe);
+        let keyframe_requests = Arc::clone(&fake.keyframe_requests);
         thread::spawn(move || {
             let mut reader = proto::Reader::new(BufReader::new(conn));
             while let Ok(msg) = reader.read_message() {
@@ -106,6 +134,10 @@ fn fake_ipad(conn: TcpStream) {
                             nonce,
                             device_ns: device_ns(),
                         });
+                    }
+                    Message::RequestKeyframe => {
+                        keyframe_requests.fetch_add(1, Ordering::SeqCst);
+                        force_keyframe.store(true, Ordering::SeqCst);
                     }
                     Message::BenchRequest { megabytes } => {
                         for _ in 0..megabytes * 16 {
@@ -123,16 +155,40 @@ fn fake_ipad(conn: TcpStream) {
 
     let mut next_audio = Instant::now();
     let mut next_stats = Instant::now();
+    let mut frame_number = 0u32;
     loop {
+        if fake.close_after.is_some_and(|d| start.elapsed() >= d) {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            return;
+        }
         let now_ns = device_ns();
-        let alive = send(Message::VideoMeta(VideoMeta {
-            pts_ns: now_ns - 3_000_000, // "captured" 3 ms ago
-            sent_ns: now_ns,
-            width: 2064,
-            height: 2752,
-            pixel_format: 0x3432_3066, // 420f
-            orientation: 6,
-        }));
+        let alive = if fake.encoded_video {
+            let keyframe =
+                force_keyframe.swap(false, Ordering::SeqCst) || frame_number.is_multiple_of(120);
+            let mut data = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }];
+            data.resize(if keyframe { 40_000 } else { 4_000 }, 0xAB);
+            send(Message::VideoFrame(VideoFrame {
+                capture_ns: now_ns - 4_000_000, // "captured" 4 ms ago
+                sent_ns: now_ns,
+                width: 1920,
+                height: 1440,
+                orientation: 3,
+                encode_us: 3_000,
+                codec: proto::CODEC_H264_ANNEX_B,
+                keyframe,
+                data,
+            }))
+        } else {
+            send(Message::VideoMeta(VideoMeta {
+                pts_ns: now_ns - 3_000_000, // "captured" 3 ms ago
+                sent_ns: now_ns,
+                width: 2064,
+                height: 2752,
+                pixel_format: 0x3432_3066, // 420f
+                orientation: 6,
+            }))
+        };
+        frame_number += 1;
         if !alive {
             return;
         }
@@ -154,6 +210,13 @@ fn fake_ipad(conn: TcpStream) {
             send(Message::Stats {
                 memory_bytes: 9 << 20,
                 dropped: 0,
+                video: fake.encoded_video.then_some(VideoStats {
+                    frames_sent: 60,
+                    bytes_sent: 3_750_000,
+                    encoder_skipped: 0,
+                    encode_avg_us: 3_000,
+                    low_latency: true,
+                }),
             });
             next_stats += Duration::from_secs(1);
         }
@@ -280,4 +343,109 @@ fn summary_ms(out: &str, label: &str) -> f64 {
         .unwrap()
         .parse()
         .unwrap_or_else(|_| panic!("can't parse '{line}'"))
+}
+
+fn v2_fake(close_after: Option<Duration>) -> (Fake, String) {
+    let fake = Fake {
+        encoded_video: true,
+        close_after,
+        ..Fake::default()
+    };
+    let address = start(fake.clone());
+    (fake, address)
+}
+
+fn start_client(address: &str, queue: &Arc<FrameQueue>) -> Client {
+    Client::start(
+        ClientOptions {
+            mux: Mux::with_address(address),
+            udid: None,
+            port: proto::DEFAULT_PORT,
+        },
+        Arc::clone(queue),
+    )
+}
+
+/// Collects frames from the queue for `duration`.
+fn collect(queue: &FrameQueue, duration: Duration) -> Vec<usbmirror::client::ReceivedFrame> {
+    let end = Instant::now() + duration;
+    let mut frames = Vec::new();
+    while Instant::now() < end {
+        frames.extend(queue.take_all(Duration::from_millis(20)));
+    }
+    frames
+}
+
+#[test]
+fn client_streams_frames_and_reconnects() {
+    // Each "broadcast" lasts 0.8 s, then the iPad side closes.
+    let (fake, address) = v2_fake(Some(Duration::from_millis(800)));
+    let queue = Arc::new(FrameQueue::new(8));
+    let client = start_client(&address, &queue);
+
+    let frames = collect(&queue, Duration::from_millis(2500));
+    let report = client.take_report();
+    assert!(
+        fake.connects.load(Ordering::SeqCst) >= 2,
+        "did not reconnect"
+    );
+    assert!(frames.len() > 60, "only {} frames", frames.len());
+    assert!(frames[0].frame.keyframe, "stream must start at a keyframe");
+    assert_eq!(frames[0].frame.width, 1920);
+    // The fake's clock is 5 s off; capture->PC should still be about 4 ms.
+    let latencies: Vec<i64> = frames.iter().filter_map(|f| f.capture_to_pc_ns).collect();
+    assert!(!latencies.is_empty(), "clock never synced");
+    let worst_ms = *latencies.iter().max().unwrap() as f64 / 1e6;
+    assert!(
+        worst_ms < 60.0,
+        "capture->PC {worst_ms} ms: clock sync is broken"
+    );
+    assert!(
+        report.events.iter().any(|e| e.starts_with("disconnected")),
+        "{:?}",
+        report.events
+    );
+    assert!(report.ipad_video.is_some_and(|v| v.low_latency));
+}
+
+#[test]
+fn client_asks_for_keyframe_after_decoder_trouble() {
+    let (fake, address) = v2_fake(None);
+    let queue = Arc::new(FrameQueue::new(8));
+    let _client = start_client(&address, &queue);
+    collect(&queue, Duration::from_millis(500));
+    assert_eq!(fake.keyframe_requests.load(Ordering::SeqCst), 0);
+
+    queue.resync(); // what the decoder does on an error
+    let frames = collect(&queue, Duration::from_millis(500));
+    assert_eq!(fake.keyframe_requests.load(Ordering::SeqCst), 1);
+    assert!(
+        frames.first().is_some_and(|f| f.frame.keyframe),
+        "resumed without a keyframe"
+    );
+}
+
+#[test]
+fn client_reports_waiting_for_broadcast() {
+    let address = start_fake(3);
+    let queue = Arc::new(FrameQueue::new(8));
+    let client = start_client(&address, &queue);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        client.take_report().connection,
+        Connection::WaitingForBroadcast
+    );
+}
+
+#[test]
+fn probe_understands_encoded_video() {
+    let (_fake, address) = v2_fake(None);
+    let (ok, out, err) = run_probe(&address, &["--seconds", "2"]);
+    println!("{out}\n{err}");
+    assert!(ok, "probe failed: {err}");
+    assert!(out.contains("1920x1440 h264 orient 3"), "no video line");
+    assert!(out.contains("Mbit/s"), "no bitrate");
+    assert!(out.contains("low-latency on"), "no encoder stats");
+    let capture = summary_ms(&out, "capture->send:");
+    assert!((3.5..4.5).contains(&capture), "capture->send {capture}");
 }

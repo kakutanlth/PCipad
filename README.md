@@ -21,22 +21,15 @@ PC:   usbmirror (Rust) <-----------+   -> window + audio -> Discord / OBS
 
 ## Status
 
-**Step 1 of 4: proof of concept.** The iPad sends only *metadata* for each
-frame and audio buffer (size, format, timestamps). The PC tool,
-`usbmirror-probe`, measures what the real pipeline will get:
+**Step 2 of 4: video.** The iPad hardware-encodes the screen as H.264
+(about 30 Mbit/s, 60 fps, no B-frames, Apple's low-latency mode) and the
+Windows viewer `usbmirror.exe` decodes it on the GPU and shows it in a window.
 
-| What                 | Why it matters                                        |
-|----------------------|-------------------------------------------------------|
-| Video fps            | Does ReplayKit deliver 60 fps during a song?          |
-| Resolution / format  | What the encoder will be fed in step 2                |
-| capture -> send      | Delay inside the iPad before a frame can leave        |
-| send -> PC, ping     | Delay added by the USB link                           |
-| App audio format     | Is game audio captured, and in what format?           |
-| Extension memory     | iPadOS kills the extension above 50 MB                |
-| `--bench` throughput | How much bitrate the cable can carry                  |
+- Step 1 (done): USB link proof of concept, measured on an M1 iPad Pro:
+  60 fps at 1920x1440, ~0.6 ms over the cable, 304 Mbit/s throughput.
+- Next: 3) game audio on the PC, 4) polish (stats overlay, latency test).
 
-Next: 2) H.264 video + Rust viewer window, 3) synced audio, 4) polish
-(reconnect, stats overlay, latency measurement).
+`usbmirror-probe.exe` is still there for diagnosing the link.
 
 ## Setup (Windows, no Mac needed)
 
@@ -46,7 +39,8 @@ Both are built by GitHub Actions on every push. Open the repository's
 **Actions** tab, pick the latest run, and download from **Artifacts**:
 
 - **iPad app** workflow -> `USBMirror-ipa` (contains `USBMirror.ipa`)
-- **PC app** workflow -> `usbmirror-windows` (contains `usbmirror-probe.exe`)
+- **PC app** workflow -> `usbmirror-windows` (contains `usbmirror.exe`, the
+  viewer, and `usbmirror-probe.exe`, the link tester)
 
 Or build the PC tool yourself with [Rust](https://rustup.rs):
 `cd pc` then `cargo build --release`.
@@ -55,7 +49,7 @@ Or build the PC tool yourself with [Rust](https://rustup.rs):
 
 Install **iTunes** from apple.com, or the **Apple Devices** app from the
 Microsoft Store. Either one provides *Apple Mobile Device Service*, which both
-the sideloading tool and `usbmirror-probe` need. Sideloadly may require
+the sideloading tool and the PC programs need. Sideloadly may require
 the apple.com (non-Microsoft Store) versions of iTunes and iCloud; follow its
 own requirements.
 
@@ -77,46 +71,70 @@ re-signed (repeat step 1; AltStore can do this automatically). Only 3
 sideloaded apps can be active at once, and the broadcast extension may count
 as one of them.
 
-### 4. Run the test
+### 4. Watch the iPad on the PC
 
 1. Open **USB Mirror** on the iPad, tap the round button, choose
    **Start Broadcast**. A red indicator appears in the status bar.
    (Or: Control Center > long-press Screen Recording > USB Mirror.)
-2. On the PC, in a terminal:
-   ```
-   usbmirror-probe.exe
-   ```
-   It prints a report every second. Leave it running.
-3. Switch to the game on the iPad and play a song for about a minute.
-4. Stop the probe with Ctrl+C, then measure throughput:
-   ```
-   usbmirror-probe.exe --bench 200 --seconds 10
-   ```
+2. On the PC, run `usbmirror.exe`. The window shows the iPad's screen. The
+   order doesn't matter: the viewer waits for the broadcast, and reconnects
+   when you stop and restart it.
+3. Switch to the game on the iPad.
 
-ReplayKit only delivers frames when the screen changes, so a still screen
-shows low fps. That's expected.
+| Key | Action |
+|---|---|
+| F11 or double-click | Fullscreen on/off (Esc leaves) |
+| R | Rotate 90° (if the picture is sideways or upside down) |
+| C | Switch color range (if blacks look grey or washed out, or dark areas are crushed) |
 
-Example report line:
+The title bar shows live numbers once a second (the console window shows the
+same line, so you can copy it):
 
 ```
-[  12s] video  60.0 fps 2064x2752 420f orient 6 | capture->send 2.1 ms (max 4.0) | send->PC 0.4 ms (max 0.9) | ping 0.62 ms
-        app audio 47/s 48000 Hz 2ch lpcm s16 BE interleaved (1024 frames) | mic none | extension 11.2 MB, 0 dropped
+USB Mirror - 60 fps | 28.4 Mbit/s | encode 4.1 ms | iPad->PC 6.0 ms | PC 3.2 ms | total 9.2 ms (max 14) | dropped iPad 0 PC 0, skipped 0 | ext 18 MB | GPU
 ```
+
+| Field | Meaning |
+|---|---|
+| encode | Time in the iPad's hardware encoder |
+| iPad->PC | From the iPad receiving the frame to the PC receiving it (encode + USB) |
+| PC | From the PC receiving the frame to handing it to the screen (decode + draw) |
+| total | The sum. Not counted: ReplayKit's own delay before the frame, and the monitor |
+| dropped / skipped | Frames thrown away to keep the delay low (should be 0 or close) |
+| ext | Memory of the iPad's broadcast extension (iPadOS kills it above 50 MB) |
+| GPU / CPU | Where the video is decoded (`--software` forces CPU) |
+
+**Streaming:** in Discord, share the "USB Mirror" window. In OBS, add a
+Window Capture of it. Game audio comes in step 3.
+
+### Testing the link
+
+`usbmirror-probe.exe` prints the link numbers once a second (fps, delay,
+bitrate, encoder, extension memory) without showing video, and
+`usbmirror-probe.exe --bench 200 --seconds 10` measures USB throughput.
+Close the viewer first: only one program can be connected at a time.
 
 ### Troubleshooting
 
 | Message | Fix |
 |---|---|
+| Title says the USB service isn't running | Install iTunes or Apple Devices (step 2). |
+| Title says "Start the broadcast" | The iPad is found but not broadcasting. Start it (step 4.1). |
+| Picture sideways or upside down | Press R. |
+| Colors look washed out or too dark | Press C. |
 | `cannot reach the usbmux service` | Install iTunes or Apple Devices (step 2). |
 | `no iPad connected by USB` | Check the cable, unlock the iPad, tap Trust. `usbmirror-probe --list` shows what the PC sees. |
-| `connection refused` | The broadcast isn't running. Start it (step 4.1). |
+| `connection refused` (probe) | The broadcast isn't running. Start it (step 4.1). |
 | App won't open after a week | Re-sign it with Sideloadly. |
 | Sideloadly complains about the bundle ID | Enable its option to change the bundle ID; the app finds its extension either way. |
 
 ## Development
 
 - PC: `cd pc && cargo test`. The tests include a fake usbmux service and fake
-  iPad (`pc/tests/fake_device.rs`), so the whole PC side runs without a device.
+  iPad (`pc/tests/fake_device.rs`), so the connection, reconnect and
+  frame-dropping logic runs without a device. The viewer's Windows-only parts
+  (`pc/src/bin/usbmirror/`: window, Media Foundation decoder, D3D11 presenter)
+  can be type-checked elsewhere with `cargo check --target x86_64-pc-windows-gnu`.
 - iPad: the Xcode project is generated from `ipad/project.yml` by
   [XcodeGen](https://github.com/yonaskolb/XcodeGen) on CI. See
   `.github/workflows/ipad.yml` for the exact build commands.

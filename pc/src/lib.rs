@@ -5,5 +5,6 @@
 //! - [`proto`]: the message format the iPad's broadcast extension speaks
 //!   (see `docs/PROTOCOL.md`).
 
+pub mod client;
 pub mod proto;
 pub mod usbmux;

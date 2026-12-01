@@ -1,4 +1,4 @@
-# Wire protocol (v1)
+# Wire protocol (v2)
 
 The iPad's broadcast extension listens on TCP port **7655**, bound to the
 iPad's loopback interface. The PC reaches it through the USB cable using
@@ -33,17 +33,24 @@ Every message, in both directions:
 | 0x05 | `BENCH_DATA` | Filler bytes for the throughput test. |
 | 0x06 | `BENCH_DONE` | `u64 total_payload_bytes` |
 | 0x07 | `EVENT`      | UTF-8 text, e.g. `paused`, `resumed`, `finished`. |
-| 0x08 | `STATS`      | `u64 extension_memory_bytes, u32 dropped_messages` (sent once per second) |
+| 0x08 | `STATS`      | `u64 extension_memory_bytes, u32 dropped_messages`, then (v2) `u32 video_frames_sent, u32 video_bytes_sent` (last second), `u32 encoder_skipped, u32 encode_avg_us, u8 low_latency`. Sent once per second. Readers must accept the short v1 form. |
+| 0x09 | `VIDEO_FRAME` | `u64 capture_ns, u64 sent_ns, u32 width, u32 height, u32 orientation, u32 encode_us, u8 codec, u8 flags`, then the encoded data. `codec` 1 = H.264 Annex B (start codes) with SPS/PPS in front of every keyframe. `flags` bit 0 = keyframe. |
 
-`VIDEO_META` and `AUDIO_META` are what step 1 sends instead of real media.
-They let us measure frame rate, audio format and capture timing before any
-encoder exists. Step 2 adds `VIDEO_FRAME` (H.264) and step 3 adds `AUDIO_PCM`.
+`VIDEO_META` (v1) described frames before there was an encoder; v2 sends
+`VIDEO_FRAME` instead. `capture_ns` is when the extension received the frame
+from ReplayKit, on its own clock. ReplayKit's presentation timestamps are not
+used: they are mostly ahead of the host clock. `AUDIO_META` stays until step 3
+adds `AUDIO_PCM`.
+
+The iPad only encodes while a PC is connected, and every connection starts
+with a keyframe.
 
 ## PC → iPad
 
 | Type | Name            | Payload |
 |------|-----------------|---------|
 | 0x81 | `PING`          | `u64 nonce`. The PC uses its own clock in ns as the nonce. |
+| 0x83 | `REQUEST_KEYFRAME` | Empty. The PC's decoder lost sync; the iPad drops video until it sends a fresh keyframe. |
 | 0x82 | `BENCH_REQUEST` | `u32 megabytes` (capped at 1024). The iPad answers with that many MiB of `BENCH_DATA` in 64 KiB messages, then `BENCH_DONE`. |
 
 ## Clock sync
@@ -62,6 +69,16 @@ measure how long a frame took to reach it.
 
 ## Backpressure
 
-Media messages are droppable. If more than 2 MiB is waiting to be sent, the
-extension drops new media messages instead of queueing them. Latency then
-stays bounded when the PC stalls. Dropped messages are counted in `STATS`.
+H.264 frames depend on earlier ones, so video is only ever dropped in whole
+runs up to the next keyframe:
+
+- **iPad:** at most 3 frames inside the encoder (extra frames are skipped
+  before encoding, which is harmless). If more than 1 MiB of video is waiting
+  to be sent, the frame is dropped, everything after it is dropped until the
+  next keyframe, and a keyframe is forced. Audio metadata is dropped beyond
+  2 MiB queued.
+- **PC:** frames wait in a short queue for the decoder. If it fills (the
+  decoder fell behind) or the decoder reports an error, the queue is
+  discarded, frames are skipped until a keyframe, and `REQUEST_KEYFRAME` is sent.
+
+Skips are counted in `STATS` (iPad) and in the viewer's title bar (PC).

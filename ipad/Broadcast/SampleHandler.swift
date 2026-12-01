@@ -2,19 +2,34 @@ import CoreMedia
 import Foundation
 import ReplayKit
 
-/// The broadcast upload extension. iPadOS starts it when you choose
-/// "USB Mirror" in the broadcast picker, then hands it every screen frame and
-/// audio buffer.
+/// The broadcast extension. iPadOS starts it when you choose "USB Mirror" in
+/// the broadcast picker, then hands it every screen frame and audio buffer.
 ///
-/// Step 1 sends only metadata about each sample (size, format, timestamps) so
-/// the PC can measure frame rate, audio format and timing. Step 2 replaces
-/// the video metadata with hardware-encoded H.264.
+/// Video is hardware-encoded to H.264 and sent as VIDEO_FRAME. Audio is still
+/// sent as metadata only (step 3 sends the samples).
 final class SampleHandler: RPBroadcastSampleHandler {
     private let server = StreamServer(port: Wire.port)
+    private let encoder = VideoEncoder()
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         let hello = Self.makeHello()
+        let server = self.server
+        let encoder = self.encoder
+
         server.onConnect = { return [hello] }
+        server.onKeyframeNeeded = { [weak encoder] in encoder?.requestKeyframe() }
+        server.appendEncoderStats = { [weak encoder] writer in
+            let stats = encoder?.takeStats() ?? (skipped: 0, encodeAvgMicros: 0, lowLatency: false)
+            writer.u32(stats.skipped)
+            writer.u32(stats.encodeAvgMicros)
+            writer.u8(stats.lowLatency ? 1 : 0)
+        }
+        encoder.onSessionCreated = { [weak server] description in
+            server?.send(Self.event(description), droppable: false)
+        }
+        encoder.onFrame = { [weak server] frame in
+            server?.sendVideo(Self.videoFrameMessage(frame), isKeyframe: frame.isKeyframe)
+        }
         server.start()
     }
 
@@ -23,18 +38,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastResumed() {
+        encoder.requestKeyframe()
         server.send(Self.event("resumed"), droppable: false)
     }
 
     override func broadcastFinished() {
         server.send(Self.event("finished"), droppable: false)
+        encoder.invalidate()
         server.stop()
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         switch sampleBufferType {
         case .video:
-            sendVideoMeta(sampleBuffer)
+            // Don't spend battery or heat encoding when no PC is listening.
+            guard server.isClientConnected else { return }
+            encoder.encode(sampleBuffer, orientation: Self.orientation(of: sampleBuffer), captureNanos: Clock.nowNanos())
         case .audioApp:
             sendAudioMeta(sampleBuffer, source: 0)
         case .audioMic:
@@ -44,22 +63,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func sendVideoMeta(_ sampleBuffer: CMSampleBuffer) {
-        guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let orientation = (CMGetAttachment(
-            sampleBuffer,
-            key: RPVideoSampleOrientationKey as CFString,
-            attachmentModeOut: nil
-        ) as? NSNumber)?.uint32Value ?? 0
+    private static func orientation(of sampleBuffer: CMSampleBuffer) -> UInt32 {
+        (CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil)
+            as? NSNumber)?.uint32Value ?? 0
+    }
 
-        var w = MessageWriter(.videoMeta)
-        w.u64(Clock.nanos(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)))
+    /// VIDEO_FRAME: u64 capture_ns, u64 sent_ns, u32 width, u32 height,
+    /// u32 orientation, u32 encode_us, u8 codec, u8 flags (bit 0 = keyframe),
+    /// then the Annex B data.
+    private static func videoFrameMessage(_ frame: VideoEncoder.Frame) -> Data {
+        var w = MessageWriter(.videoFrame, capacity: frame.annexB.count + 34)
+        w.u64(frame.captureNanos)
         w.u64(Clock.nowNanos())
-        w.u32(UInt32(CVPixelBufferGetWidth(image)))
-        w.u32(UInt32(CVPixelBufferGetHeight(image)))
-        w.u32(CVPixelBufferGetPixelFormatType(image))
-        w.u32(orientation)
-        server.send(w.encoded(), droppable: true)
+        w.u32(UInt32(frame.width))
+        w.u32(UInt32(frame.height))
+        w.u32(frame.orientation)
+        w.u32(frame.encodeMicros)
+        w.u8(VideoCodec.h264AnnexB.rawValue)
+        w.u8(frame.isKeyframe ? 1 : 0)
+        w.bytes(frame.annexB)
+        return w.encoded()
     }
 
     private func sendAudioMeta(_ sampleBuffer: CMSampleBuffer, source: UInt8) {
@@ -86,6 +109,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             "model": DeviceInfo.model,
             "os": ProcessInfo.processInfo.operatingSystemVersionString,
             "app": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
+            "video": "h264",
         ]
         var w = MessageWriter(.hello)
         w.bytes((try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])) ?? Data("{}".utf8))

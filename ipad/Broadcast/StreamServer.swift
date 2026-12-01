@@ -21,6 +21,11 @@ final class StreamServer {
     /// Called on the server queue when a PC connects; returns the messages to
     /// send first (the hello).
     var onConnect: (() -> [Data])?
+    /// Called on the server queue when the stream needs a new keyframe: a PC
+    /// connected, asked for one, or video had to be dropped.
+    var onKeyframeNeeded: (() -> Void)?
+    /// Appends encoder fields to each STATS message (called on the server queue).
+    var appendEncoderStats: ((inout MessageWriter) -> Void)?
 
     private let port: UInt16
     private let queue = DispatchQueue(label: "usbmirror.server", qos: .userInteractive)
@@ -29,10 +34,26 @@ final class StreamServer {
     private var statsTimer: DispatchSourceTimer?
     private var running = false
     private var droppedMessages: UInt32 = 0
+    private var waitingForKeyframe = true
+    private var videoFramesSent: UInt32 = 0
+    private var videoBytesSent: UInt32 = 0
 
-    /// Media is dropped rather than queued beyond this, so a slow PC causes
-    /// skipped frames instead of growing delay.
+    private let connectedLock = NSLock()
+    private var connectedFlag = false
+    /// Readable from any thread; lets the capture path skip encoding when no PC
+    /// is listening.
+    var isClientConnected: Bool {
+        connectedLock.lock()
+        defer { connectedLock.unlock() }
+        return connectedFlag
+    }
+
+    /// Small media (audio metadata) is dropped beyond this much queued data.
     private let maxBytesInFlight = 2 * 1024 * 1024
+    /// Video is dropped beyond this, so a slow PC causes a skipped stretch and
+    /// a fresh keyframe instead of a growing delay. About a quarter second at
+    /// 30 Mbit/s; a 1920x1440 keyframe is a few hundred KB.
+    private let maxVideoBytesInFlight = 1024 * 1024
     private static let benchChunkSize = 64 * 1024
     private static let benchChunk: Data = {
         var w = MessageWriter(.benchData, capacity: StreamServer.benchChunkSize)
@@ -65,14 +86,44 @@ final class StreamServer {
             self.listener?.cancel()
             self.listener = nil
             self.client?.connection.cancel()
-            self.client = nil
+            self.setClient(nil)
         }
     }
 
     /// Sends a message to the connected PC, if any. Droppable messages
-    /// (media) are skipped when the PC isn't keeping up.
+    /// (small media metadata) are skipped when the PC isn't keeping up.
     func send(_ message: Data, droppable: Bool) {
         queue.async { self.sendNow(message, droppable: droppable) }
+    }
+
+    /// Sends one encoded video frame. H.264 frames depend on the previous
+    /// ones, so once any frame is dropped, everything is dropped until the
+    /// next keyframe, and a keyframe is requested.
+    func sendVideo(_ message: Data, isKeyframe: Bool) {
+        queue.async {
+            guard let client = self.client else { return }
+            if self.waitingForKeyframe && !isKeyframe {
+                self.droppedMessages &+= 1
+                return
+            }
+            if client.bytesInFlight > self.maxVideoBytesInFlight {
+                self.droppedMessages &+= 1
+                self.waitingForKeyframe = true
+                self.onKeyframeNeeded?()
+                return
+            }
+            self.waitingForKeyframe = false
+            self.videoFramesSent &+= 1
+            self.videoBytesSent &+= UInt32(clamping: message.count)
+            self.send(message, to: client)
+        }
+    }
+
+    private func setClient(_ client: Client?) {
+        self.client = client
+        connectedLock.lock()
+        connectedFlag = client != nil
+        connectedLock.unlock()
     }
 
     // MARK: - Listener
@@ -115,8 +166,9 @@ final class StreamServer {
             old.connection.cancel()
         }
         let client = Client(connection)
-        self.client = client
+        setClient(client)
         droppedMessages = 0
+        waitingForKeyframe = true
         connection.stateUpdateHandler = { [weak self, weak client] state in
             guard let self = self, let client = client else { return }
             switch state {
@@ -124,11 +176,12 @@ final class StreamServer {
                 for message in self.onConnect?() ?? [] {
                     self.sendNow(message, droppable: false)
                 }
+                self.onKeyframeNeeded?()
                 self.receive(client)
             case .failed(let error):
                 self.drop(client, reason: "\(error)")
             case .cancelled:
-                if self.client === client { self.client = nil }
+                if self.client === client { self.setClient(nil) }
             default:
                 break
             }
@@ -139,7 +192,7 @@ final class StreamServer {
     private func drop(_ client: Client, reason: String) {
         NSLog("[USBMirror] PC disconnected: \(reason)")
         client.connection.cancel()
-        if self.client === client { self.client = nil }
+        if self.client === client { setClient(nil) }
     }
 
     // MARK: - Receiving
@@ -183,6 +236,10 @@ final class StreamServer {
             client.benchTotal = Int(min(megabytes, 1024)) * 1024 * 1024
             client.benchRemaining = client.benchTotal
             pumpBench(client)
+        case .requestKeyframe?:
+            // The PC's decoder lost track; P-frames are useless until a keyframe.
+            waitingForKeyframe = true
+            onKeyframeNeeded?()
         default:
             break // Unknown messages are ignored for forward compatibility.
         }
@@ -231,11 +288,18 @@ final class StreamServer {
         }
     }
 
+    /// STATS layout: u64 memory, u32 dropped, u32 video frames sent and u32
+    /// video bytes sent in the last second, then the encoder's fields.
     private func sendStats() {
         guard client != nil else { return }
         var stats = MessageWriter(.stats)
         stats.u64(MemoryUsage.footprintBytes())
         stats.u32(droppedMessages)
+        stats.u32(videoFramesSent)
+        stats.u32(videoBytesSent)
+        appendEncoderStats?(&stats)
+        videoFramesSent = 0
+        videoBytesSent = 0
         sendNow(stats.encoded(), droppable: false)
     }
 }

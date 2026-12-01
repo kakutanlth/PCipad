@@ -4,7 +4,7 @@ import Foundation
 enum Wire {
     /// TCP port the extension listens on, on the iPad's loopback interface.
     static let port: UInt16 = 7655
-    static let version = 1
+    static let version = 2
     static let maxMessageLength = 16 * 1024 * 1024
 }
 
@@ -18,9 +18,17 @@ enum MessageType: UInt8 {
     case benchDone = 0x06
     case event = 0x07
     case stats = 0x08
+    case videoFrame = 0x09
     // PC -> iPad
     case ping = 0x81
     case benchRequest = 0x82
+    case requestKeyframe = 0x83
+}
+
+/// Codec identifiers used in VIDEO_FRAME.
+enum VideoCodec: UInt8 {
+    /// H.264 Annex B byte stream (start codes), SPS/PPS before every keyframe.
+    case h264AnnexB = 1
 }
 
 /// Builds one message: u32 length (type + payload), u8 type, payload.

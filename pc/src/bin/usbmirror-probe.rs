@@ -288,6 +288,8 @@ struct Window {
     send_to_pc: Summary,
     rtt: Summary,
     best_rtt_ns: Option<u64>,
+    video_bytes: u64,
+    keyframes: u32,
 }
 
 #[derive(Default)]
@@ -302,6 +304,7 @@ struct State {
     last_app_audio: Option<AudioMeta>,
     last_mic_audio: Option<AudioMeta>,
     extension_stats: Option<(u64, u32)>,
+    encoder_stats: Option<proto::VideoStats>,
     bench_first_ns: Option<u64>,
     bench_last_ns: u64,
     bench_bytes: u64,
@@ -319,6 +322,25 @@ impl State {
             Message::Hello(json) => {
                 self.log.push(format!("Connected. iPad says: {json}"));
                 self.hello = Some(json);
+            }
+            Message::VideoFrame(f) => {
+                for w in [&mut self.window, &mut self.totals] {
+                    w.video_bytes += f.data.len() as u64;
+                    w.keyframes += f.keyframe as u32;
+                }
+                // Encoded frames carry the extension's own capture time, so
+                // capture->send is reliable here (it includes encoding).
+                self.handle(
+                    Message::VideoMeta(VideoMeta {
+                        pts_ns: f.capture_ns,
+                        sent_ns: f.sent_ns,
+                        width: f.width,
+                        height: f.height,
+                        pixel_format: u32::from_be_bytes(*b"h264"),
+                        orientation: f.orientation,
+                    }),
+                    recv_ns,
+                );
             }
             Message::VideoMeta(v) => {
                 for w in [&mut self.window, &mut self.totals] {
@@ -392,10 +414,15 @@ impl State {
             Message::Stats {
                 memory_bytes,
                 dropped,
+                video,
             } => {
                 self.extension_stats = Some((memory_bytes, dropped));
+                self.encoder_stats = video;
             }
-            Message::Ping { .. } | Message::BenchRequest { .. } | Message::Unknown(_) => {}
+            Message::Ping { .. }
+            | Message::BenchRequest { .. }
+            | Message::RequestKeyframe
+            | Message::Unknown(_) => {}
         }
     }
 
@@ -443,6 +470,26 @@ impl State {
             }
             None => "extension --".into(),
         };
+        let encoder = match (w.video_bytes, self.encoder_stats) {
+            (0, _) => String::new(),
+            (bytes, enc) => {
+                let mut line = format!(
+                    " | {:.1} Mbit/s, {} keyframes",
+                    bytes as f64 * 8.0 / secs / 1e6,
+                    w.keyframes
+                );
+                if let Some(e) = enc {
+                    line += &format!(
+                        ", encode {:.1} ms, {} skipped, low-latency {}",
+                        e.encode_avg_us as f64 / 1e3,
+                        e.encoder_skipped,
+                        if e.low_latency { "on" } else { "off" }
+                    );
+                }
+                line
+            }
+        };
+        let ext = ext + &encoder;
         format!(
             "[{elapsed_s:4}s] {video} | ping {}\n        app audio {} | mic {} | {ext}",
             w.rtt.avg().map_or("--".into(), |r| format!("{r:.2} ms")),
