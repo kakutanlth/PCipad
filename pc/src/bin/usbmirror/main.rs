@@ -32,8 +32,8 @@ OPTIONS:
     --no-sync                 Don't delay video automatically to match the audio
     -h, --help                Show this help
 
-The audio device and buffer are normally picked from the right-click menu and
-remembered in usbmirror-settings.txt. --audio-device and --audio-buffer
+The audio device, buffer and volume are normally picked from the right-click
+menu and remembered in usbmirror-settings.txt. --audio-device and --audio-buffer
 override them each time the viewer starts.
 
 RIGHT-CLICK the picture for the settings menu.
@@ -43,7 +43,7 @@ KEYS:
     R                    Rotate 90°             C       Switch color range
     M                    Mute on/off            V       Tearing on/off
     [ ]                  Audio buffer -/+ 5 ms  , .     Video delay -/+ 5 ms
-    S                    Auto sync on/off";
+    S                    Auto sync on/off       Up Down Volume +/- 5% (or the mouse wheel)";
 
 struct Args {
     udid: Option<String>,
@@ -153,7 +153,7 @@ mod viewer {
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_F11, VK_UP};
 
     use usbmirror::audio::AudioBuffer;
     use usbmirror::client::{
@@ -218,10 +218,21 @@ mod viewer {
         range_flipped: bool,
         /// Remembered between runs.
         settings: Settings,
+        /// Settings changed since they were last written. Saving waits for
+        /// the next once-a-second tick so dragging the volume slider doesn't
+        /// rewrite the file on every pixel.
+        settings_changed: bool,
     }
 
     impl Controls {
-        fn save_settings(&self) {
+        fn settings_changed(&mut self) {
+            self.settings_changed = true;
+        }
+
+        fn save_settings_if_changed(&mut self) {
+            if !std::mem::take(&mut self.settings_changed) {
+                return;
+            }
             match self.settings.save() {
                 Ok(()) => {}
                 Err(e) => eprintln!(
@@ -262,6 +273,9 @@ mod viewer {
         let audio = args
             .audio
             .then(|| Arc::new(AudioBuffer::new(settings.audio_buffer_ms)));
+        if let Some(a) = &audio {
+            a.set_volume(settings.volume);
+        }
         let audio_output = audio
             .as_ref()
             .map(|buffer| AudioOutput::start(Arc::clone(buffer), settings.audio_device.clone()));
@@ -288,6 +302,7 @@ mod viewer {
             extra_turns: 0,
             range_flipped: false,
             settings,
+            settings_changed: false,
         };
         let mut stats = ViewerStats::default();
         let mut next_report = Instant::now() + Duration::from_secs(1);
@@ -298,7 +313,10 @@ mod viewer {
             let mut redraw = false;
             for event in window.pump() {
                 match event {
-                    WindowEvent::Close => return Ok(()),
+                    WindowEvent::Close => {
+                        controls.save_settings_if_changed();
+                        return Ok(());
+                    }
                     WindowEvent::Resized(w, h) => {
                         if let Err(e) = presenter.resize(w, h) {
                             eprintln!("resize failed: {e}");
@@ -317,6 +335,26 @@ mod viewer {
                                 &mut controls,
                             );
                         }
+                    }
+                    WindowEvent::Volume(percent) => {
+                        apply(
+                            Action::Volume(percent as f64),
+                            &mut window,
+                            &mut presenter,
+                            audio.as_deref(),
+                            audio_output.as_ref(),
+                            &mut controls,
+                        );
+                    }
+                    WindowEvent::Wheel(delta) => {
+                        apply(
+                            Action::VolumeStep(VOLUME_STEP * delta as f64 / 120.0),
+                            &mut window,
+                            &mut presenter,
+                            audio.as_deref(),
+                            audio_output.as_ref(),
+                            &mut controls,
+                        );
                     }
                     WindowEvent::Menu => {
                         if let Some(action) =
@@ -468,6 +506,7 @@ mod viewer {
                     title_state = title;
                 }
                 stats.reset_window();
+                controls.save_settings_if_changed();
             }
         }
     }
@@ -485,7 +524,15 @@ mod viewer {
         VideoDelayStep(f64),
         /// `None` follows the Windows default device.
         AudioDevice(Option<String>),
+        ShowVolumeSlider,
+        /// Percent, from the slider.
+        Volume(f64),
+        /// Percent up or down, from the keys or the mouse wheel.
+        VolumeStep(f64),
     }
+
+    /// Volume change per arrow key press or wheel notch, in percent.
+    const VOLUME_STEP: f64 = 5.0;
 
     fn key_action(key: u16, window: &Window) -> Option<Action> {
         Some(match key {
@@ -500,6 +547,8 @@ mod viewer {
             VK_OEM_6 => Action::AudioBufferStep(5.0),
             VK_OEM_COMMA => Action::VideoDelayStep(-5.0),
             VK_OEM_PERIOD => Action::VideoDelayStep(5.0),
+            k if k == VK_UP.0 => Action::VolumeStep(VOLUME_STEP),
+            k if k == VK_DOWN.0 => Action::VolumeStep(-VOLUME_STEP),
             _ => return None,
         })
     }
@@ -570,7 +619,7 @@ mod viewer {
                     a.set_target_ms(settings::clamp_audio_buffer(ms));
                     println!("audio buffer {:.0} ms", a.target_ms());
                     controls.settings.audio_buffer_ms = a.target_ms();
-                    controls.save_settings();
+                    controls.settings_changed();
                 }
             }
             Action::VideoDelayStep(step) => {
@@ -581,6 +630,31 @@ mod viewer {
                     controls.sync.delay_ms
                 );
             }
+            Action::ShowVolumeSlider => {
+                if let Some(a) = audio {
+                    window.show_volume_slider(a.volume().round() as u32);
+                }
+            }
+            Action::Volume(percent) | Action::VolumeStep(percent) => {
+                if let Some(a) = audio {
+                    let from_slider = matches!(action, Action::Volume(_));
+                    let percent = if from_slider {
+                        percent
+                    } else {
+                        a.volume() + percent
+                    };
+                    let percent = percent.clamp(0.0, 100.0).round();
+                    if percent != a.volume() {
+                        a.set_volume(percent);
+                        if !from_slider {
+                            window.set_volume_slider(percent as u32);
+                            println!("volume {percent:.0}%");
+                        }
+                        controls.settings.volume = percent;
+                        controls.settings_changed();
+                    }
+                }
+            }
             Action::AudioDevice(device) => {
                 if let Some(output) = audio_output {
                     println!(
@@ -589,7 +663,7 @@ mod viewer {
                     );
                     output.set_device(device.clone());
                     controls.settings.audio_device = device;
-                    controls.save_settings();
+                    controls.settings_changed();
                 }
             }
         }
@@ -603,6 +677,7 @@ mod viewer {
     const CMD_TEARING: u32 = 4;
     const CMD_MUTE: u32 = 5;
     const CMD_AUTO_SYNC: u32 = 6;
+    const CMD_VOLUME: u32 = 7;
     const CMD_DEFAULT_DEVICE: u32 = 100;
     /// Plus the device's index in the list (up to 99 devices).
     const CMD_DEVICE: u32 = 101;
@@ -682,6 +757,10 @@ mod viewer {
                 items: buffers,
             });
 
+            items.push(MenuItem::command(
+                CMD_VOLUME,
+                format!("Volume: {:.0}%...\tUp/Down, wheel", a.volume()),
+            ));
             items.push(MenuItem::command(CMD_MUTE, "Mute (the stream too)\tM").checked(a.muted()));
             items.push(
                 MenuItem::command(CMD_AUTO_SYNC, "Auto sync video to audio\tS")
@@ -709,6 +788,7 @@ mod viewer {
             CMD_TEARING => Action::Tearing,
             CMD_MUTE => Action::Mute,
             CMD_AUTO_SYNC => Action::AutoSync,
+            CMD_VOLUME => Action::ShowVolumeSlider,
             CMD_DEFAULT_DEVICE => Action::AudioDevice(None),
             id if (CMD_DEVICE..CMD_DEVICE + MAX_DEVICES as u32).contains(&id) => {
                 Action::AudioDevice(Some(devices.get((id - CMD_DEVICE) as usize)?.clone()))
@@ -790,6 +870,8 @@ mod viewer {
                 }
                 if a.muted {
                     t += ", muted";
+                } else if a.volume < 100.0 {
+                    t += &format!(", volume {:.0}%", a.volume);
                 }
                 t += &format!(
                     " | video delay {:.0} ms{}",

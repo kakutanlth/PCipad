@@ -1,5 +1,8 @@
 //! A plain Win32 window. Discord and OBS can capture it with ordinary window
 //! capture. Window messages are collected into a list the main loop drains.
+//!
+//! The volume slider is a small separate window owned by the viewer, so it
+//! stays on top of it but doesn't show up in a capture of the viewer window.
 
 use std::sync::Mutex;
 
@@ -7,16 +10,30 @@ use windows::core::PCWSTR;
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint, MonitorFromWindow, ValidateRect,
+    COLOR_BTNFACE, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBM_SETPAGESIZE, TBM_SETPOS,
+    TBM_SETRANGE, TBM_SETTICFREQ, TBS_AUTOTICKS, TBS_TOOLTIPS, TRACKBAR_CLASSW,
+};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// TBM_GETPOS (WM_USER): the slider's position.
+const TBM_GETPOS: u32 = WM_USER;
 
 pub enum WindowEvent {
     Resized(u32, u32),
     Key(u16),
     /// Right-click (or the keyboard's menu key): show the settings menu.
     Menu,
+    /// The volume slider moved (percent).
+    Volume(u32),
+    /// Mouse wheel turned; 120 per notch, positive away from the user.
+    Wheel(i32),
     Redraw,
     Close,
 }
@@ -131,6 +148,24 @@ pub struct Window {
     pub hwnd: HWND,
     /// Saved style and position while in borderless fullscreen.
     windowed: Option<(isize, RECT)>,
+    volume: Option<VolumeSlider>,
+}
+
+/// The volume window and the slider inside it.
+struct VolumeSlider {
+    window: HWND,
+    slider: HWND,
+}
+
+impl VolumeSlider {
+    /// The user can close it at any time; then the handles are stale.
+    fn is_open(&self) -> bool {
+        unsafe { IsWindow(Some(self.window)).as_bool() }
+    }
+}
+
+fn volume_title(percent: u32) -> HSTRING {
+    HSTRING::from(format!("Volume {percent}%"))
 }
 
 impl Window {
@@ -173,6 +208,7 @@ impl Window {
             Ok(Window {
                 hwnd,
                 windowed: None,
+                volume: None,
             })
         }
     }
@@ -185,6 +221,27 @@ impl Window {
                 if msg.message == WM_QUIT {
                     push(WindowEvent::Close);
                     break;
+                }
+                if let Some(v) = self.volume.as_ref().filter(|v| v.is_open()) {
+                    if msg.hwnd == v.slider || msg.hwnd == v.window {
+                        // Esc closes the volume window.
+                        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                            let _ = PostMessageW(Some(v.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            continue;
+                        }
+                        // A sideways slider treats wheel-up and the Up key
+                        // as "lower"; make them raise the volume, as they
+                        // do over the picture.
+                        if msg.message == WM_MOUSEWHEEL {
+                            push(WindowEvent::Wheel(wheel_delta(msg.wParam)));
+                            continue;
+                        }
+                        let key = msg.wParam.0 as u16;
+                        if msg.message == WM_KEYDOWN && (key == VK_UP.0 || key == VK_DOWN.0) {
+                            push(WindowEvent::Key(key));
+                            continue;
+                        }
+                    }
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -238,6 +295,37 @@ impl Window {
             // Destroys the submenus too.
             let _ = DestroyMenu(menu);
             (chosen.0 > 0).then_some(chosen.0 as u32)
+        }
+    }
+
+    /// Opens the volume window near the mouse pointer (or brings it back
+    /// to the front if it's already open).
+    pub fn show_volume_slider(&mut self, percent: u32) {
+        unsafe {
+            if let Some(v) = self.volume.as_ref().filter(|v| v.is_open()) {
+                let _ = SetForegroundWindow(v.window);
+                let _ = SetFocus(Some(v.slider));
+                return;
+            }
+            match create_volume_slider(self.hwnd, percent) {
+                Ok(v) => self.volume = Some(v),
+                Err(e) => eprintln!("cannot open the volume slider: {e}"),
+            }
+        }
+    }
+
+    /// Moves the volume slider, if it's open, after a change from elsewhere.
+    pub fn set_volume_slider(&self, percent: u32) {
+        if let Some(v) = self.volume.as_ref().filter(|v| v.is_open()) {
+            unsafe {
+                SendMessageW(
+                    v.slider,
+                    TBM_SETPOS,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(percent as isize)),
+                );
+                let _ = SetWindowTextW(v.window, &volume_title(percent));
+            }
         }
     }
 
@@ -328,6 +416,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 push(WindowEvent::Key(VK_DOUBLE_CLICK));
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                push(WindowEvent::Wheel(wheel_delta(wparam)));
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -339,3 +431,124 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
 /// Pseudo key code for a double click (toggles fullscreen like F11).
 pub const VK_DOUBLE_CLICK: u16 = 0xFFFF;
+
+fn wheel_delta(wparam: WPARAM) -> i32 {
+    ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32
+}
+
+unsafe fn create_volume_slider(owner: HWND, percent: u32) -> Result<VolumeSlider> {
+    let instance = GetModuleHandleW(None)?;
+    let controls = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_BAR_CLASSES,
+    };
+    let _ = InitCommonControlsEx(&controls);
+    // Registering twice fails harmlessly.
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(volume_wndproc),
+        hInstance: instance.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+        lpszClassName: w!("UsbMirrorVolume"),
+        ..Default::default()
+    };
+    RegisterClassExW(&class);
+
+    // Sizes in pixels at 100% scaling, scaled for the monitor.
+    let dpi = GetDpiForWindow(owner).max(96);
+    let px = |v: i32| v * dpi as i32 / 96;
+    let (client_w, client_h, margin) = (px(340), px(48), px(8));
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let ex_style = WS_EX_TOOLWINDOW;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    let _ = AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi);
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+
+    // Just above the mouse pointer, kept on its monitor.
+    let mut at = POINT::default();
+    let _ = GetCursorPos(&mut at);
+    let mut x = at.x - w / 2;
+    let mut y = at.y - h - px(12);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+        let work = info.rcWork;
+        x = x.clamp(work.left, (work.right - w).max(work.left));
+        y = y.clamp(work.top, (work.bottom - h).max(work.top));
+    }
+
+    let window = CreateWindowExW(
+        ex_style,
+        w!("UsbMirrorVolume"),
+        &volume_title(percent),
+        style,
+        x,
+        y,
+        w,
+        h,
+        Some(owner),
+        None,
+        Some(instance.into()),
+        None,
+    )?;
+    let slider = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        TRACKBAR_CLASSW,
+        None,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(TBS_AUTOTICKS | TBS_TOOLTIPS),
+        margin,
+        margin / 2,
+        client_w - 2 * margin,
+        client_h - margin,
+        Some(window),
+        None,
+        Some(instance.into()),
+        None,
+    )?;
+    // Range 0-100 (MAKELONG(min, max)), a tick every 10, Page Up/Down by 10.
+    SendMessageW(
+        slider,
+        TBM_SETRANGE,
+        Some(WPARAM(1)),
+        Some(LPARAM(100 << 16)),
+    );
+    SendMessageW(slider, TBM_SETTICFREQ, Some(WPARAM(10)), None);
+    SendMessageW(slider, TBM_SETPAGESIZE, None, Some(LPARAM(10)));
+    SendMessageW(
+        slider,
+        TBM_SETPOS,
+        Some(WPARAM(1)),
+        Some(LPARAM(percent as isize)),
+    );
+    let _ = ShowWindow(window, SW_SHOW);
+    let _ = SetFocus(Some(slider));
+    Ok(VolumeSlider { window, slider })
+}
+
+extern "system" fn volume_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            // The slider reports every move (dragging, clicks, arrow keys).
+            WM_HSCROLL if lparam.0 != 0 => {
+                let slider = HWND(lparam.0 as *mut _);
+                let percent = SendMessageW(slider, TBM_GETPOS, None, None).0.clamp(0, 100) as u32;
+                let _ = SetWindowTextW(hwnd, &volume_title(percent));
+                push(WindowEvent::Volume(percent));
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}

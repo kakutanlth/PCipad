@@ -112,6 +112,15 @@ pub struct AudioStats {
     /// PC's sound card. `None` until audio has played.
     pub latency_ms: Option<f64>,
     pub muted: bool,
+    /// Volume in percent (0-100).
+    pub volume: f64,
+}
+
+/// Loudness feels roughly logarithmic, so the volume percentage is mapped
+/// to a gain by a cubic curve (50% = -18 dB), like many audio mixers.
+pub fn volume_gain(percent: f64) -> f32 {
+    let v = (percent / 100.0).clamp(0.0, 1.0);
+    (v * v * v) as f32
 }
 
 struct State {
@@ -131,6 +140,10 @@ struct State {
     packet_ms: f64,
     device_latency_ms: f64,
     muted: bool,
+    volume: f64,
+    /// Gain applied at the end of the last pull; ramps toward the volume's
+    /// gain over one pull so moving the slider doesn't click.
+    gain: f32,
 }
 
 pub struct AudioBuffer {
@@ -234,6 +247,8 @@ impl AudioBuffer {
                 packet_ms: 0.0,
                 device_latency_ms: 0.0,
                 muted: false,
+                volume: 100.0,
+                gain: 1.0,
             }),
         }
     }
@@ -319,6 +334,17 @@ impl AudioBuffer {
             written += 1;
         }
         // Keep HALF_TAPS - 1 frames of history behind the read position.
+        // Volume, ramped across this pull from the previous gain.
+        let (from, to) = (s.gain, volume_gain(s.volume));
+        if from != 1.0 || to != 1.0 {
+            let step = (to - from) / n as f32;
+            for (i, frame) in out.chunks_exact_mut(2).enumerate() {
+                let g = from + step * (i + 1) as f32;
+                frame[0] *= g;
+                frame[1] *= g;
+            }
+        }
+        s.gain = to;
         let consumed = (pos as usize).saturating_sub(HALF_TAPS - 1).min(available);
         s.samples.drain(..consumed * 2);
         s.pos = pos - consumed as f64;
@@ -352,6 +378,15 @@ impl AudioBuffer {
 
     pub fn muted(&self) -> bool {
         self.state.lock().unwrap().muted
+    }
+
+    /// Sets the volume in percent (0-100).
+    pub fn set_volume(&self, percent: f64) {
+        self.state.lock().unwrap().volume = percent.clamp(0.0, 100.0);
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.state.lock().unwrap().volume
     }
 
     /// The sound card (re)started, e.g. after switching device: audio that
@@ -396,6 +431,7 @@ impl AudioBuffer {
             packets: s.packets,
             latency_ms,
             muted: s.muted,
+            volume: s.volume,
         }
     }
 }
@@ -606,5 +642,42 @@ mod tests {
         buf.pull(&mut out);
         assert!(out.iter().all(|&v| v == 0.0));
         assert!(buf.stats().buffered_ms < 47.0);
+    }
+
+    #[test]
+    fn volume_ramps_without_jumps() {
+        let buf = AudioBuffer::new(20.0);
+        buf.push(44_100, &vec![0.5f32; 4096 * 2], None);
+        let mut out = vec![0f32; 441 * 2];
+        buf.pull(&mut out);
+        assert!(out.iter().all(|&v| (v - 0.5).abs() < 1e-4));
+
+        buf.set_volume(50.0);
+        buf.pull(&mut out);
+        // The first pull after a change fades from full to the new level...
+        let target = 0.5 * volume_gain(50.0);
+        assert!((out[0] - 0.5).abs() < 0.01, "{}", out[0]);
+        assert!((out[out.len() - 1] - target).abs() < 1e-4);
+        for pair in out.windows(4) {
+            assert!((pair[0] - pair[2]).abs() < 0.01, "step too big");
+        }
+        // ...and then stays there.
+        buf.pull(&mut out);
+        assert!(out.iter().all(|&v| (v - target).abs() < 1e-4));
+
+        buf.set_volume(0.0);
+        buf.pull(&mut out);
+        buf.pull(&mut out);
+        assert!(out.iter().all(|&v| v == 0.0));
+        assert_eq!(buf.stats().volume, 0.0);
+    }
+
+    #[test]
+    fn volume_curve() {
+        assert_eq!(volume_gain(100.0), 1.0);
+        assert_eq!(volume_gain(0.0), 0.0);
+        assert_eq!(volume_gain(150.0), 1.0);
+        let db = 20.0 * (volume_gain(50.0) as f64).log10();
+        assert!((db + 18.06).abs() < 0.1, "{db}");
     }
 }

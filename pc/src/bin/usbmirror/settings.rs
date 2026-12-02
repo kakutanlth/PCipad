@@ -6,6 +6,7 @@
 //! ```text
 //! audio_device=Speakers (USB DAC)
 //! audio_buffer_ms=25
+//! volume=80
 //! ```
 //!
 //! An empty `audio_device` means "follow the Windows default device".
@@ -22,6 +23,8 @@ pub struct Settings {
     /// Playback device name; `None` follows the Windows default device.
     pub audio_device: Option<String>,
     pub audio_buffer_ms: f64,
+    /// Percent, 0-100.
+    pub volume: f64,
 }
 
 impl Default for Settings {
@@ -29,6 +32,7 @@ impl Default for Settings {
         Settings {
             audio_device: None,
             audio_buffer_ms: DEFAULT_AUDIO_BUFFER_MS,
+            volume: 100.0,
         }
     }
 }
@@ -62,6 +66,13 @@ impl Settings {
                         }
                     }
                 }
+                "volume" => {
+                    if let Ok(v) = value.parse::<f64>() {
+                        if v.is_finite() {
+                            settings.volume = v.clamp(0.0, 100.0).round();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -73,9 +84,11 @@ impl Settings {
             "# USB Mirror viewer settings, changed from the right-click menu.\n\
              # An empty audio_device follows the Windows default device.\n\
              audio_device={}\n\
-             audio_buffer_ms={}\n",
+             audio_buffer_ms={}\n\
+             volume={}\n",
             self.audio_device.as_deref().unwrap_or(""),
-            self.audio_buffer_ms
+            self.audio_buffer_ms,
+            self.volume
         )
     }
 
@@ -126,6 +139,7 @@ mod tests {
         let s = Settings {
             audio_device: Some("Speakers (USB DAC = 2)".into()),
             audio_buffer_ms: 25.0,
+            volume: 35.0,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         assert_eq!(
@@ -146,6 +160,10 @@ mod tests {
             Settings::parse("audio_buffer_ms=inf").audio_buffer_ms,
             DEFAULT_AUDIO_BUFFER_MS
         );
+        assert_eq!(Settings::parse("volume=250").volume, 100.0);
+        assert_eq!(Settings::parse("volume=-3").volume, 0.0);
+        // Files saved before the volume setting existed keep full volume.
+        assert_eq!(Settings::parse("audio_buffer_ms=25\n").volume, 100.0);
     }
 
     #[test]

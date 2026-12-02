@@ -85,8 +85,8 @@ as one of them.
 3. Switch to the game on the iPad.
 
 **Right-click the picture** for the settings menu: audio output device, audio
-buffer, mute, sync, tearing, rotation, color range and fullscreen. The audio
-device and buffer are remembered in `usbmirror-settings.txt` next to
+buffer, volume, mute, sync, tearing, rotation, color range and fullscreen. The
+audio device, buffer and volume are remembered in `usbmirror-settings.txt` next to
 `usbmirror.exe`. The menu doesn't appear in a Discord or OBS window capture,
 but the picture pauses while it's open.
 
@@ -94,6 +94,7 @@ but the picture pauses while it's open.
 |---|---|
 | F11 or double-click | Fullscreen on/off (Esc leaves) |
 | Right-click | Settings menu |
+| Up / Down or mouse wheel | Volume +/- 5% (right-click > Volume opens a slider) |
 | M | Mute the PC's copy of the audio on/off (the stream gets silence too) |
 | S | Automatic audio/video sync on/off (on by default) |
 | `,` and `.` | Video delay -/+ 5 ms (turns automatic sync off) |
@@ -132,6 +133,9 @@ the PC, by default on Windows' default playback device.
 - Pick the device in the right-click menu > **Audio output**. It switches
   straight away and is remembered. If that device is unplugged, the viewer
   waits for it to come back (pick another, or "Windows default", meanwhile).
+- **Volume:** right-click > Volume opens a slider (Esc or × closes it), or
+  use Up/Down or the mouse wheel over the picture. It changes the viewer's
+  own sound, so a Discord or OBS capture of the viewer gets the same level.
 - `usbmirror.exe --list-audio-devices` lists playback devices.
   `--audio-device "Name"` (part of the name is enough) and `--audio-buffer MS`
   override the saved choice every time the viewer starts, so leave them out
